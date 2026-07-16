@@ -1,0 +1,24 @@
+# Binaries
+/runner
+/runner.exe
+/bin/
+/dist/
+
+# Go
+*.test
+*.out
+coverage.html
+
+# Local data
+*.db
+*.sqlite3
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
+
+# Tooling metadata
+.atl/
