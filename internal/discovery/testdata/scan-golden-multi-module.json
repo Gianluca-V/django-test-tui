@@ -1,0 +1,38 @@
+{
+  "modules": [
+    {
+      "id": "app1.tests",
+      "path": "app1/tests.py",
+      "classes": [
+        {
+          "id": "app1.tests.FirstTest",
+          "name": "FirstTest",
+          "methods": [
+            {"id": "app1.tests.FirstTest.test_one", "name": "test_one"}
+          ]
+        },
+        {
+          "id": "app1.tests.SecondTest",
+          "name": "SecondTest",
+          "methods": [
+            {"id": "app1.tests.SecondTest.test_two", "name": "test_two"},
+            {"id": "app1.tests.SecondTest.test_three", "name": "test_three"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "app2.tests.test_models",
+      "path": "app2/tests/test_models.py",
+      "classes": [
+        {
+          "id": "app2.tests.test_models.ModelTest",
+          "name": "ModelTest",
+          "methods": [
+            {"id": "app2.tests.test_models.ModelTest.test_creation", "name": "test_creation"}
+          ]
+        }
+      ]
+    }
+  ]
+}

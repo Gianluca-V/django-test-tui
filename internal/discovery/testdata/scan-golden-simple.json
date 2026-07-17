@@ -1,0 +1,18 @@
+{
+  "modules": [
+    {
+      "id": "app1.tests",
+      "path": "app1/tests.py",
+      "classes": [
+        {
+          "id": "app1.tests.MyTest",
+          "name": "MyTest",
+          "methods": [
+            {"id": "app1.tests.MyTest.test_foo", "name": "test_foo"},
+            {"id": "app1.tests.MyTest.test_bar", "name": "test_bar"}
+          ]
+        }
+      ]
+    }
+  ]
+}

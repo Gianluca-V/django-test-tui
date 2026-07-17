@@ -1,0 +1,15 @@
+{
+  "modules": [
+    {
+      "id": "app1.tests",
+      "path": "app1/tests.py",
+      "classes": [
+        {
+          "id": "wrong.id.MyTest",
+          "name": "MyTest",
+          "methods": []
+        }
+      ]
+    }
+  ]
+}
