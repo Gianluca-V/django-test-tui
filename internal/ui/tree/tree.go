@@ -207,6 +207,33 @@ func rowFromNode(n *node) Row {
 	}
 }
 
+// SelectedLabels returns the minimal set of dotted-path ids covering every
+// selected node, for translating a tree selection into a manage.py test
+// selection (see design: "Arbitrary-scope selection"). A fully Selected
+// node contributes only its own id -- manage.py test runs everything under
+// that path, so descendants of a fully-selected node are never separately
+// listed. A Partial node is walked into instead, so only its actually
+// Selected descendants are included. Order matches tree order (roots, then
+// depth-first children), which is stable and deterministic across calls.
+func (m Model) SelectedLabels() []string {
+	var out []string
+	for _, r := range m.roots {
+		collectSelectedLabels(r, &out)
+	}
+	return out
+}
+
+func collectSelectedLabels(n *node, out *[]string) {
+	switch n.sel {
+	case Selected:
+		*out = append(*out, n.id)
+	case Partial:
+		for _, c := range n.children {
+			collectSelectedLabels(c, out)
+		}
+	}
+}
+
 // Update handles a tea.Msg. Only tea.KeyMsg is currently handled; other
 // message types are ignored (returned unchanged), matching the
 // bubbletea-tui skill's per-sub-model routing contract.

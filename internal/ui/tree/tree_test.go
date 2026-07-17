@@ -363,6 +363,92 @@ func TestModel_SetHeight_ReclampsOffsetAroundCursor(t *testing.T) {
 	}
 }
 
+func TestModel_SelectedLabels_NoSelection_IsEmpty(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+
+	got := m.SelectedLabels()
+	if len(got) != 0 {
+		t.Fatalf("SelectedLabels() = %v, want empty (nothing selected)", got)
+	}
+}
+
+func TestModel_SelectedLabels_SingleMethod(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+	m = down(m) // FooTest (class)
+	m = down(m) // test_a (method)
+	m = toggleSelect(m)
+
+	got := m.SelectedLabels()
+	want := []string{"app1.tests.FooTest.test_a"}
+	if !equalStrings(got, want) {
+		t.Fatalf("SelectedLabels() = %v, want %v", got, want)
+	}
+}
+
+// TestModel_SelectedLabels_FullySelectedModule_ContributesOnlyItsOwnID
+// proves the minimal-covering-set contract: a fully Selected node
+// contributes its own dotted id directly (manage.py test runs everything
+// under that path) -- its descendants are never separately listed.
+func TestModel_SelectedLabels_FullySelectedModule_ContributesOnlyItsOwnID(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+	m = toggleSelect(m) // select app1.tests (module, cursor starts there)
+
+	got := m.SelectedLabels()
+	want := []string{"app1.tests"}
+	if !equalStrings(got, want) {
+		t.Fatalf("SelectedLabels() = %v, want %v (only the module id, no descendant ids)", got, want)
+	}
+}
+
+// TestModel_SelectedLabels_PartialSelection_WalksIntoDescendants proves the
+// other half: a Partial node is walked into so only its actually-Selected
+// descendants appear, never the Partial node's own id (running "the whole
+// partial subtree" would run more than what's checked).
+func TestModel_SelectedLabels_PartialSelection_WalksIntoDescendants(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+	m = down(m) // FooTest (class)
+	m = down(m) // test_a (method)
+	m = toggleSelect(m)
+
+	got := m.SelectedLabels()
+	want := []string{"app1.tests.FooTest.test_a"}
+	if !equalStrings(got, want) {
+		t.Fatalf("SelectedLabels() = %v, want %v (FooTest/app1.tests stay Partial, walked into rather than listed)", got, want)
+	}
+}
+
+func TestModel_SelectedLabels_MixedAcrossModules_PreservesTreeOrder(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+
+	// Select app1.tests.FooTest.test_b (method 2 of module 1).
+	m = down(m) // FooTest (class)
+	m = down(m) // test_a
+	m = down(m) // test_b
+	m = toggleSelect(m)
+
+	// Select the whole of app2.tests (module).
+	m = down(m) // app2.tests (module)
+	m = toggleSelect(m)
+
+	got := m.SelectedLabels()
+	want := []string{"app1.tests.FooTest.test_b", "app2.tests"}
+	if !equalStrings(got, want) {
+		t.Fatalf("SelectedLabels() = %v, want %v (tree order: module1 methods before module2)", got, want)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func rowsByID(rows []Row) map[string]Row {
 	out := make(map[string]Row, len(rows))
 	for _, r := range rows {
