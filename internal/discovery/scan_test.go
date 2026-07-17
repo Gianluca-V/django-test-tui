@@ -73,9 +73,13 @@ func TestScan_RealPythonAgainstFixtureDjangoProject(t *testing.T) {
 
 // TestScan_NonExistentProjectDirReturnsError proves a bad projectDir
 // surfaces as a Go error (actionable) rather than a panic or silent
-// empty tree -- exercised without -short since it's fast and needs no
-// real filesystem fixture beyond a path that doesn't exist.
+// empty tree. It still spawns a real interpreter subprocess (Scan's
+// extraction + exec.Command path), so it is -short-skippable like every
+// other real-subprocess test in this codebase.
 func TestScan_NonExistentProjectDirReturnsError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-subprocess integration test in -short mode")
+	}
 	interp := findRealPythonInterpreter(t)
 
 	_, err := Scan(interp, "testdata/this_directory_does_not_exist")
