@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/runner"
 	"github.com/gianluca-v/django-test-tui/internal/ui"
 )
 
@@ -34,6 +37,55 @@ func (p projectDiscoverer) Discover() (discovery.Tree, error) {
 	return discovery.Scan(interp, root)
 }
 
+// projectRunner implements ui.TestRunner against the real spawn pipeline
+// (project detection, interpreter resolution, shim extraction,
+// internal/runner.Spawn). internal/ui depends only on the TestRunner/
+// RunHandle interfaces, never on internal/runner's concrete API.
+//
+// Root/interpreter resolution is re-run fresh on every Start() call rather
+// than cached from the initial discovery pass -- discovery only returns a
+// Tree, not the resolved root/interpreter, and re-resolving is cheap
+// (filesystem checks, no subprocess beyond the one being started) compared
+// to threading extra state through the tea.Msg cycle.
+type projectRunner struct {
+	dir string
+}
+
+func (p projectRunner) Start(selection []string) (ui.RunHandle, error) {
+	root, err := discovery.FindProjectRoot(p.dir)
+	if err != nil {
+		return nil, err
+	}
+
+	interp, err := discovery.InterpreterResolver{}.Resolve(root)
+	if err != nil {
+		return nil, err
+	}
+
+	extracted, err := pyshim.Extract()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := runner.Config{Extracted: extracted, Selection: selection, BaseEnv: os.Environ()}
+	r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
+	if err != nil {
+		extracted.Cleanup()
+		return nil, err
+	}
+
+	// The extracted shim must stay on disk for the whole subprocess
+	// lifetime; schedule cleanup once the run reaches its confirmed
+	// done-signal (see internal/runner.Run.Done -- both reader goroutines
+	// have exited by then, so nothing can still be importing the shim).
+	go func() {
+		<-r.Done()
+		extracted.Cleanup()
+	}()
+
+	return r, nil
+}
+
 func main() {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -41,7 +93,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd})
+	model := ui.NewModel(projectDiscoverer{dir: cwd}, projectRunner{dir: cwd})
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
