@@ -29,7 +29,7 @@ func (p projectDiscoverer) Discover() (discovery.Tree, error) {
 		return discovery.Tree{}, err
 	}
 
-	interp, err := discovery.InterpreterResolver{}.Resolve(root)
+	interp, err := newInterpreterResolver().Resolve(root)
 	if err != nil {
 		return discovery.Tree{}, err
 	}
@@ -57,7 +57,7 @@ func (p projectRunner) Start(selection []string) (ui.RunHandle, error) {
 		return nil, err
 	}
 
-	interp, err := discovery.InterpreterResolver{}.Resolve(root)
+	interp, err := newInterpreterResolver().Resolve(root)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +67,12 @@ func (p projectRunner) Start(selection []string) (ui.RunHandle, error) {
 		return nil, err
 	}
 
-	cfg := runner.Config{Extracted: extracted, Selection: selection, BaseEnv: os.Environ()}
+	cfg := runner.Config{
+		Extracted:       extracted,
+		Selection:       selection,
+		InterpreterArgs: interp.Args,
+		BaseEnv:         os.Environ(),
+	}
 	r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
 	if err != nil {
 		extracted.Cleanup()
