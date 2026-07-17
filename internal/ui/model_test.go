@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,6 +11,8 @@ import (
 	"github.com/charmbracelet/x/exp/teatest"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 )
 
 // fakeDiscoverer is a test double for Discoverer -- internal/ui depends
@@ -22,6 +25,77 @@ type fakeDiscoverer struct {
 
 func (f fakeDiscoverer) Discover() (discovery.Tree, error) {
 	return f.tree, f.err
+}
+
+// fakeRunHandle is a test double for RunHandle -- internal/ui depends only
+// on this interface, never internal/runner's concrete *runner.Run, so
+// tests never spawn a real subprocess.
+type fakeRunHandle struct {
+	events chan pyshim.Event
+	done   chan struct{}
+
+	mu          sync.Mutex
+	cancelCalls int
+}
+
+func newFakeRunHandle() *fakeRunHandle {
+	return &fakeRunHandle{events: make(chan pyshim.Event, 16), done: make(chan struct{})}
+}
+
+func (f *fakeRunHandle) Events() <-chan pyshim.Event { return f.events }
+func (f *fakeRunHandle) Done() <-chan struct{}       { return f.done }
+
+func (f *fakeRunHandle) Cancel() error {
+	f.mu.Lock()
+	f.cancelCalls++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeRunHandle) cancelCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancelCalls
+}
+
+// closeEvents closes the events channel, simulating the run reaching its
+// terminal (reader-goroutines-exited) state.
+func (f *fakeRunHandle) closeEvents() { close(f.events) }
+
+// fakeTestRunner is a test double for TestRunner -- internal/ui depends
+// only on this interface, never internal/runner's concrete spawn pipeline,
+// so tests never spawn a real subprocess.
+type fakeTestRunner struct {
+	handle RunHandle
+	err    error
+
+	mu          sync.Mutex
+	startedWith [][]string
+}
+
+func (f *fakeTestRunner) Start(selection []string) (RunHandle, error) {
+	f.mu.Lock()
+	f.startedWith = append(f.startedWith, append([]string(nil), selection...))
+	f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.handle, nil
+}
+
+func (f *fakeTestRunner) startCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.startedWith)
+}
+
+func (f *fakeTestRunner) lastSelection() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.startedWith) == 0 {
+		return nil
+	}
+	return f.startedWith[len(f.startedWith)-1]
 }
 
 func smallDiscoveredTree() discovery.Tree {
@@ -59,7 +133,7 @@ func TestModelUpdateQuit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := NewModel(fakeDiscoverer{})
+			m := NewModel(fakeDiscoverer{}, &fakeTestRunner{})
 
 			_, cmd := m.Update(tt.msg)
 			if cmd == nil {
@@ -77,7 +151,7 @@ func TestModelUpdateQuit(t *testing.T) {
 // TestModelInteractiveQuit drives the root Model through a real tea.Program
 // via teatest and asserts the program terminates on ctrl+c.
 func TestModelInteractiveQuit(t *testing.T) {
-	tm := teatest.NewTestModel(t, NewModel(fakeDiscoverer{}))
+	tm := teatest.NewTestModel(t, NewModel(fakeDiscoverer{}, &fakeTestRunner{}))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
 
@@ -89,7 +163,7 @@ func TestModelInteractiveQuit(t *testing.T) {
 // feeding its resulting message back into Update populates the tree
 // sub-model and flips discovery state to ready.
 func TestModel_Init_DiscoversTreeOnSuccess(t *testing.T) {
-	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()})
+	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, &fakeTestRunner{})
 
 	if m.discoveryState != discoveryLoading {
 		t.Fatalf("initial discoveryState = %v, want discoveryLoading", m.discoveryState)
@@ -126,7 +200,7 @@ func TestModel_Init_DiscoversTreeOnSuccess(t *testing.T) {
 // actionable message, not crash or show a blank screen.
 func TestModel_Update_DiscoveryError_ShowsActionableMessage(t *testing.T) {
 	wantErr := errors.New("no manage.py found in this directory")
-	m := NewModel(fakeDiscoverer{err: wantErr})
+	m := NewModel(fakeDiscoverer{err: wantErr}, &fakeTestRunner{})
 
 	updated, cmd := m.Update(treeDiscoveredMsg{err: wantErr})
 	if cmd != nil {
@@ -148,7 +222,7 @@ func TestModel_Update_DiscoveryError_ShowsActionableMessage(t *testing.T) {
 // routing requirement: tab/shift+tab cycle discovery -> run -> verbose and
 // back.
 func TestModel_ScreenCycling_NextAndPrev(t *testing.T) {
-	m := NewModel(fakeDiscoverer{})
+	m := NewModel(fakeDiscoverer{}, &fakeTestRunner{})
 	if m.screen != ScreenDiscovery {
 		t.Fatalf("initial screen = %v, want ScreenDiscovery", m.screen)
 	}
@@ -186,7 +260,7 @@ func TestModel_ScreenCycling_NextAndPrev(t *testing.T) {
 // root model's Update must not leak key events into an inactive screen's
 // state.
 func TestModel_KeyRouting_OnlyReachesTreeOnDiscoveryScreen(t *testing.T) {
-	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()})
+	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, &fakeTestRunner{})
 	updated, _ := m.Update(treeDiscoveredMsg{tree: smallDiscoveredTree()})
 	m = updated.(Model)
 
@@ -233,7 +307,7 @@ func TestModel_KeyRouting_OnlyReachesTreeOnDiscoveryScreen(t *testing.T) {
 func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	tm := teatest.NewTestModel(
 		t,
-		NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}),
+		NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, &fakeTestRunner{}),
 		teatest.WithInitialTermSize(80, 24),
 	)
 
@@ -250,7 +324,7 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
-		return bytes.Contains(bts, []byte("run screen"))
+		return bytes.Contains(bts, []byte("no run yet"))
 	}, teatest.WithDuration(2*time.Second))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
@@ -270,4 +344,250 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	if final.tree.Cursor() != 1 {
 		t.Fatalf("tree cursor after round-tripping through run/verbose screens = %d, want 1 (state lost on screen switch)", final.tree.Cursor())
 	}
+}
+
+// readyModel builds a Model whose discovery has already completed
+// successfully against smallDiscoveredTree(), saving every live-results
+// test from repeating the Init/treeDiscoveredMsg dance.
+func readyModel(runner TestRunner) Model {
+	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, runner)
+	updated, _ := m.Update(treeDiscoveredMsg{tree: smallDiscoveredTree()})
+	return updated.(Model)
+}
+
+func pressRune(m Model, r rune) (Model, tea.Cmd) {
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	return updated.(Model), cmd
+}
+
+// TestModel_RunSelectedKey_StartsRunWithTreeSelection covers "Selection ->
+// run request": pressing 'r' on a ready Discovery screen translates the
+// tree's current selection into a manage.py selection via
+// tree.SelectedLabels, dispatches it through the injected TestRunner, and
+// (once the resulting runStartedMsg is applied) switches to the Run screen
+// with a live runscreen.Model in StateRunning.
+func TestModel_RunSelectedKey_StartsRunWithTreeSelection(t *testing.T) {
+	runner := &fakeTestRunner{handle: newFakeRunHandle()}
+	m := readyModel(runner)
+
+	// Select the whole app1.tests module (cursor starts there).
+	m, _ = pressRune(m, ' ')
+
+	m, cmd := pressRune(m, 'r')
+	if cmd == nil {
+		t.Fatalf("Update() on 'r' with a ready selection returned a nil cmd, want startRunCmd")
+	}
+
+	msg := cmd()
+	started, ok := msg.(runStartedMsg)
+	if !ok {
+		t.Fatalf("cmd() = %T, want runStartedMsg", msg)
+	}
+	if runner.startCount() != 1 {
+		t.Fatalf("runner.startCount() = %d, want 1", runner.startCount())
+	}
+	if got := runner.lastSelection(); len(got) != 1 || got[0] != "app1.tests" {
+		t.Fatalf("runner.lastSelection() = %v, want [app1.tests]", got)
+	}
+
+	updated, cmd := m.Update(started)
+	m = updated.(Model)
+	if m.screen != ScreenRun {
+		t.Fatalf("screen after a successful run start = %v, want ScreenRun", m.screen)
+	}
+	if m.runScreen.State() != runscreen.StateRunning {
+		t.Fatalf("runScreen.State() = %v, want StateRunning", m.runScreen.State())
+	}
+	if cmd == nil {
+		t.Fatalf("Update(runStartedMsg) returned a nil cmd, want a batch kicking off WaitForEvents+spinner")
+	}
+}
+
+// TestModel_RunSelectedKey_EmptySelection_RunsEverything proves that
+// pressing 'r' with nothing selected in the tree runs the whole suite
+// (empty selection), matching internal/runner.Config.Selection's own
+// "empty means the full suite" contract.
+func TestModel_RunSelectedKey_EmptySelection_RunsEverything(t *testing.T) {
+	runner := &fakeTestRunner{handle: newFakeRunHandle()}
+	m := readyModel(runner)
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if cmd == nil {
+		t.Fatalf("Update() on 'r' with no selection returned a nil cmd, want startRunCmd")
+	}
+	cmd()
+
+	if got := runner.lastSelection(); len(got) != 0 {
+		t.Fatalf("runner.lastSelection() = %v, want empty (full suite)", got)
+	}
+}
+
+// TestModel_RunSelectedKey_NoOp_WhenDiscoveryNotReady proves the
+// keybinding is inert before discovery has produced a tree to select from.
+func TestModel_RunSelectedKey_NoOp_WhenDiscoveryNotReady(t *testing.T) {
+	runner := &fakeTestRunner{handle: newFakeRunHandle()}
+	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, runner) // still discoveryLoading
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if cmd != nil {
+		t.Fatalf("Update() on 'r' before discovery is ready returned a non-nil cmd, want nil")
+	}
+	if runner.startCount() != 0 {
+		t.Fatalf("runner.startCount() = %d, want 0", runner.startCount())
+	}
+}
+
+// TestModel_RunSelectedKey_NoOp_WhileRunInProgress covers the design's
+// "synchronous teardown before a new run starts": the UI must refuse to
+// dispatch a second run while the current one hasn't reached a terminal
+// state.
+func TestModel_RunSelectedKey_NoOp_WhileRunInProgress(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := readyModel(runner)
+
+	m, cmd := pressRune(m, 'r')
+	started := cmd().(runStartedMsg)
+	updated, _ := m.Update(started)
+	m = updated.(Model)
+	if m.runScreen.State() != runscreen.StateRunning {
+		t.Fatalf("precondition: runScreen.State() = %v, want StateRunning", m.runScreen.State())
+	}
+
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if cmd != nil {
+		t.Fatalf("Update() on 'r' while a run is in progress returned a non-nil cmd, want nil (no overlapping runs)")
+	}
+	if runner.startCount() != 1 {
+		t.Fatalf("runner.startCount() = %d, want 1 (a second 'r' must not start a second run)", runner.startCount())
+	}
+}
+
+// TestModel_RunEventRouting_UpdatesEvenWhenScreenNotActive covers the
+// design's "Run-event routing when the Run screen is NOT active": run
+// events must keep updating run state even after the user navigates to a
+// different screen, so switching back later shows current progress rather
+// than stale state.
+func TestModel_RunEventRouting_UpdatesEvenWhenScreenNotActive(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := readyModel(runner)
+
+	m, cmd := pressRune(m, 'r')
+	started := cmd().(runStartedMsg)
+	updated, _ := m.Update(started)
+	m = updated.(Model)
+	if m.screen != ScreenRun {
+		t.Fatalf("screen after run start = %v, want ScreenRun", m.screen)
+	}
+
+	// Navigate away from the run screen.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(Model)
+	if m.screen != ScreenVerbose {
+		t.Fatalf("screen after tab from Run = %v, want ScreenVerbose", m.screen)
+	}
+
+	updated, _ = m.Update(runscreen.EventBatchMsg{
+		Gen:    m.runGen,
+		Events: []pyshim.Event{{Event: pyshim.EventTestStart, ID: "app1.tests"}},
+	})
+	m = updated.(Model)
+
+	rows := m.runScreen.Rows()
+	if len(rows) == 0 || rows[0].Status != runscreen.StatusRunning {
+		t.Fatalf("runScreen rows after an event while on a different screen = %+v, want the first row Running (events must keep updating run state off-screen)", rows)
+	}
+}
+
+// TestModel_CancelKey_DispatchesCancelAndMarksRequested covers the
+// design's cancel flow: keypress -> RunHandle.Cancel() dispatch, and once
+// the channel subsequently closes, the run screen resolves to
+// StateCancelled (not StateIncomplete) because the cancel was
+// user-requested.
+func TestModel_CancelKey_DispatchesCancelAndMarksRequested(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := readyModel(runner)
+
+	m, cmd := pressRune(m, 'r')
+	started := cmd().(runStartedMsg)
+	updated, _ := m.Update(started)
+	m = updated.(Model)
+
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = updated.(Model)
+	if cmd == nil {
+		t.Fatalf("Update() on 'c' during an active run returned a nil cmd, want the cancel dispatch cmd")
+	}
+	cmd()
+
+	if handle.cancelCount() != 1 {
+		t.Fatalf("handle.cancelCount() = %d, want 1", handle.cancelCount())
+	}
+
+	updated, _ = m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Closed: true})
+	m = updated.(Model)
+	if m.runScreen.State() != runscreen.StateCancelled {
+		t.Fatalf("runScreen.State() after cancel + closed channel = %v, want StateCancelled", m.runScreen.State())
+	}
+}
+
+// TestModel_CancelKey_NoOp_WhenNoRunActive proves the cancel keybinding is
+// inert when there is nothing to cancel.
+func TestModel_CancelKey_NoOp_WhenNoRunActive(t *testing.T) {
+	runner := &fakeTestRunner{handle: newFakeRunHandle()}
+	m := readyModel(runner)
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if cmd != nil {
+		t.Fatalf("Update() on 'c' with no active run returned a non-nil cmd, want nil")
+	}
+}
+
+// TestModel_LiveResultsFlow_SelectRunUpdateComplete is the full teatest
+// integration flow required by 1e: select a node in the discovery tree,
+// trigger a run, observe live per-test status updates as fake NDJSON
+// events arrive, and see the run reach its completed terminal state -- all
+// driven through a real tea.Program via a fake TestRunner/RunHandle (no
+// real subprocess).
+func TestModel_LiveResultsFlow_SelectRunUpdateComplete(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+
+	tm := teatest.NewTestModel(
+		t,
+		NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, runner),
+		teatest.WithInitialTermSize(80, 24),
+	)
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("app1/tests.py"))
+	}, teatest.WithDuration(2*time.Second))
+
+	// Select the whole app1.tests module, then trigger a run.
+	tm.Send(tea.KeyMsg{Type: tea.KeySpace})
+	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("running"))
+	}, teatest.WithDuration(2*time.Second))
+
+	handle.events <- pyshim.Event{Event: pyshim.EventSuiteBuilt, Total: 1}
+	handle.events <- pyshim.Event{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_a"}
+	handle.events <- pyshim.Event{Event: pyshim.EventTestEnd, ID: "app1.tests.FooTest.test_a", Outcome: pyshim.OutcomePass}
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("[PASS] app1.tests.FooTest.test_a"))
+	}, teatest.WithDuration(2*time.Second))
+
+	handle.events <- pyshim.Event{Event: pyshim.EventRunEnd, Passed: 1}
+	handle.closeEvents()
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("completed:"))
+	}, teatest.WithDuration(2*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
+	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
 }
