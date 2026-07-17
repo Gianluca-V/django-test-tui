@@ -20,23 +20,34 @@ type Config struct {
 	// suite.
 	Selection []string
 
+	// InterpreterArgs are prefix args the resolved interpreter needs
+	// before the script/module path -- e.g. ["-3"] for the Windows-only
+	// final `py -3` interpreter tier (see
+	// discovery.InterpreterResolver.Resolve). Spawn passes the
+	// interpreter executable itself separately; Args() prepends these so
+	// the full invocation becomes e.g. `py -3 manage.py test ...` instead
+	// of a bare `py manage.py test ...` that silently drops the "-3".
+	InterpreterArgs []string
+
 	// BaseEnv is the environment to inherit before patching in
 	// PYTHONPATH (e.g. os.Environ()). DJANGO_SETTINGS_MODULE, if present,
 	// passes through unchanged -- Config never touches it.
 	BaseEnv []string
 }
 
-// Args assembles the manage.py test invocation argv (excluding the
+// Args assembles the full test-run invocation argv (excluding the
 // interpreter executable itself):
 //
-//	["manage.py", "test", "--testrunner=<pkg>.NDJSONRunner", "-v0", <selection...>]
+//	[<InterpreterArgs...>, "manage.py", "test", "--testrunner=<pkg>.NDJSONRunner", "-v0", <selection...>]
 func (c Config) Args() []string {
-	args := []string{
+	args := make([]string, 0, len(c.InterpreterArgs)+4+len(c.Selection))
+	args = append(args, c.InterpreterArgs...)
+	args = append(args,
 		"manage.py",
 		"test",
-		"--testrunner=" + pyshim.TestRunnerArg(c.Extracted.PackageName),
+		"--testrunner="+pyshim.TestRunnerArg(c.Extracted.PackageName),
 		"-v0",
-	}
+	)
 	return append(args, c.Selection...)
 }
 

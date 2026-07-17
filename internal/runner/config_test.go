@@ -50,6 +50,42 @@ func TestConfig_Args_MultiSelectionPreservesOrder(t *testing.T) {
 	}
 }
 
+// TestConfig_Args_PrependsInterpreterArgs is a regression test for the
+// carried-forward gap from PR1e: the Windows-only final `py -3` interpreter
+// tier resolves an Interpreter{Path: "py", Args: ["-3"]}, but Config.Args()
+// never surfaced those prefix args, so Spawn would invoke a bare `py`
+// (missing "-3") instead of `py -3`. InterpreterArgs must be prepended
+// before "manage.py", not appended after the selection.
+func TestConfig_Args_PrependsInterpreterArgs(t *testing.T) {
+	cfg := Config{
+		Extracted:       &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
+		InterpreterArgs: []string{"-3"},
+		Selection:       []string{"app.tests.TestCase.test_method"},
+	}
+	got := cfg.Args()
+	want := []string{
+		"-3",
+		"manage.py", "test",
+		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0",
+		"app.tests.TestCase.test_method",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Args() = %v, want %v", got, want)
+	}
+}
+
+// TestConfig_Args_EmptyInterpreterArgs_UnchangedFromBaseline triangulates
+// the zero case: no InterpreterArgs (the common venv/system-python path)
+// must produce exactly the same argv as before this fix.
+func TestConfig_Args_EmptyInterpreterArgs_UnchangedFromBaseline(t *testing.T) {
+	cfg := Config{Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"}}
+	got := cfg.Args()
+	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Args() = %v, want %v", got, want)
+	}
+}
+
 func TestConfig_Env_AddsPYTHONPATHWhenAbsent(t *testing.T) {
 	cfg := Config{
 		Extracted: &pyshim.Extracted{Dir: `C:\tmp\shimdir`},
