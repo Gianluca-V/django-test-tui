@@ -1,0 +1,8 @@
+{"v":1,"event":"run_start","ts":1700000000000,"run_id":"11111111-1111-1111-1111-111111111111"}
+{"v":1,"event":"suite_built","ts":1700000000010,"run_id":"11111111-1111-1111-1111-111111111111","total":2}
+{"v":1,"event":"test_start","ts":1700000000020,"run_id":"11111111-1111-1111-1111-111111111111","id":"app.tests.ExampleTest.test_one"}
+{"v":1,"event":"stdout","ts":1700000000021,"run_id":"11111111-1111-1111-1111-111111111111","id":"app.tests.ExampleTest.test_one","data":"hello\n"}
+{"v":1,"event":"test_end","ts":1700000000030,"run_id":"11111111-1111-1111-1111-111111111111","id":"app.tests.ExampleTest.test_one","outcome":"pass","duration_ms":5}
+{"v":1,"event":"test_start","ts":1700000000040,"run_id":"11111111-1111-1111-1111-111111111111","id":"app.tests.ExampleTest.test_two"}
+{"v":1,"event":"test_end","ts":1700000000050,"run_id":"11111111-1111-1111-1111-111111111111","id":"app.tests.ExampleTest.test_two","outcome":"fail","duration_ms":3,"traceback":"Traceback (most recent call last):\n  AssertionError: boom"}
+{"v":1,"event":"run_end","ts":1700000000060,"run_id":"11111111-1111-1111-1111-111111111111","passed":1,"failed":1,"errored":0,"skipped":0,"expected_failures":0,"unexpected_successes":0}
