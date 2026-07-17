@@ -15,6 +15,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 	"github.com/gianluca-v/django-test-tui/internal/ui/tree"
+	"github.com/gianluca-v/django-test-tui/internal/ui/verbose"
 )
 
 // Screen identifies which top-level screen is currently active. The root
@@ -102,12 +103,20 @@ type Model struct {
 	// runner starts new test runs; runHandle/runGen/runScreen/runStartErr
 	// track the currently (or most recently) active run. runGen guards
 	// against stale events from a superseded/cancelled run reaching the
-	// current runScreen (see runscreen.EventBatchMsg.Gen).
+	// current runScreen (see runscreen.EventBatchMsg.Gen). runNote surfaces
+	// a one-off status message on the run screen (currently only the
+	// rerun-failed "nothing to rerun" edge case).
 	runner      TestRunner
 	runHandle   RunHandle
 	runGen      int
 	runScreen   runscreen.Model
 	runStartErr error
+	runNote     string
+
+	// verboseScreen shows the currently-open test's full captured detail
+	// (see internal/ui/verbose); its zero value is the idle "no test
+	// selected" state.
+	verboseScreen verbose.Model
 
 	width, height int
 }
@@ -152,6 +161,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.help.Width = msg.Width
 		m.tree = m.tree.SetHeight(treeViewHeight(msg.Height))
+		m.verboseScreen = m.verboseScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		return m, nil
 
 	case treeDiscoveredMsg:
@@ -217,11 +227,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.startRunFromSelection()
 		case key.Matches(msg, m.keys.Cancel):
 			return m.cancelActiveRun()
+		case m.screen == ScreenRun && key.Matches(msg, m.keys.OpenDetail):
+			return m.openDetailFromRunScreen()
+		case m.screen == ScreenRun && key.Matches(msg, m.keys.RerunFailed):
+			return m.rerunFailed()
+		case m.screen == ScreenVerbose && key.Matches(msg, m.keys.Back) && !m.verboseScreen.Searching():
+			m.screen = ScreenRun
+			return m, nil
 		}
 
-		if m.screen == ScreenDiscovery && m.discoveryState == discoveryReady {
+		switch m.screen {
+		case ScreenDiscovery:
+			if m.discoveryState == discoveryReady {
+				var cmd tea.Cmd
+				m.tree, cmd = m.tree.Update(msg)
+				return m, cmd
+			}
+		case ScreenRun:
 			var cmd tea.Cmd
-			m.tree, cmd = m.tree.Update(msg)
+			m.runScreen, cmd = m.runScreen.Update(msg)
+			return m, cmd
+		case ScreenVerbose:
+			var cmd tea.Cmd
+			m.verboseScreen, cmd = m.verboseScreen.Update(msg)
 			return m, cmd
 		}
 		return m, nil
@@ -251,7 +279,59 @@ func (m Model) startRunFromSelection() (tea.Model, tea.Cmd) {
 	selection := m.tree.SelectedLabels()
 	m.runGen++
 	m.runStartErr = nil
+	m.runNote = ""
 	return m, startRunCmd(m.runner, selection, m.runGen)
+}
+
+// openDetailFromRunScreen opens the verbose detail pane for the run
+// screen's currently-selected row (spec: verbose-output, "open from run
+// screen (enter on a test row)"). A no-op if there is no selected row or
+// nothing has been captured for it yet.
+func (m Model) openDetailFromRunScreen() (tea.Model, tea.Cmd) {
+	id := m.runScreen.SelectedID()
+	if id == "" {
+		return m, nil
+	}
+	detail, ok := m.runScreen.Detail(id)
+	if !ok {
+		return m, nil
+	}
+
+	vs := verbose.New(detail)
+	if m.width > 0 && m.height > 0 {
+		// Only resize once a real tea.WindowSizeMsg has arrived --
+		// otherwise keep verbose.New's own sane default size (matches how
+		// tree.New's initial size is treated before the first
+		// WindowSizeMsg).
+		vs = vs.SetSize(m.width, treeViewHeight(m.height))
+	}
+	m.verboseScreen = vs
+	m.screen = ScreenVerbose
+	return m, nil
+}
+
+// rerunFailed builds the failed-set selection from the most recently
+// completed run (failed/errored/unexpected_success, see
+// runscreen.Model.FailedIDs) and dispatches it as a brand-new run through
+// the same TestRunner interface, with a fresh generation (task 1f.2:
+// "rerun-failed"). Gated to a terminal run state; the empty-failed-set edge
+// ("all green") is a no-op that surfaces a status note instead of starting
+// an empty run.
+func (m Model) rerunFailed() (tea.Model, tea.Cmd) {
+	if m.runner == nil || !m.runScreen.State().IsTerminal() {
+		return m, nil
+	}
+
+	failed := m.runScreen.FailedIDs()
+	if len(failed) == 0 {
+		m.runNote = "no failed tests to rerun"
+		return m, nil
+	}
+
+	m.runNote = ""
+	m.runGen++
+	m.runStartErr = nil
+	return m, startRunCmd(m.runner, failed, m.runGen)
 }
 
 // cancelActiveRun marks the run screen's cancel-requested flag (so a
@@ -313,7 +393,7 @@ func (m Model) screenBody() string {
 	case ScreenRun:
 		return m.runView()
 	case ScreenVerbose:
-		return "verbose screen (placeholder -- wired in a later phase)\n"
+		return m.verboseScreen.View()
 	default:
 		return ""
 	}
@@ -323,7 +403,11 @@ func (m Model) runView() string {
 	if m.runStartErr != nil {
 		return fmt.Sprintf("could not start run: %v\n\npress r on the Discovery screen to try again\n", m.runStartErr)
 	}
-	return m.runScreen.View()
+	view := m.runScreen.View()
+	if m.runNote != "" {
+		view += m.runNote + "\n"
+	}
+	return view
 }
 
 func (m Model) discoveryView() string {

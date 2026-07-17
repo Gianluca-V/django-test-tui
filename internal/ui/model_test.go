@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -76,11 +77,22 @@ type fakeTestRunner struct {
 func (f *fakeTestRunner) Start(selection []string) (RunHandle, error) {
 	f.mu.Lock()
 	f.startedWith = append(f.startedWith, append([]string(nil), selection...))
+	handle := f.handle
 	f.mu.Unlock()
 	if f.err != nil {
 		return nil, f.err
 	}
-	return f.handle, nil
+	return handle, nil
+}
+
+// setHandle swaps the handle returned by the next Start() call -- used by
+// rerun-failed tests that need a second, freshly-open events channel for
+// the rerun (the first run's fakeRunHandle already had its channel closed
+// to reach a terminal state).
+func (f *fakeTestRunner) setHandle(h RunHandle) {
+	f.mu.Lock()
+	f.handle = h
+	f.mu.Unlock()
 }
 
 func (f *fakeTestRunner) startCount() int {
@@ -328,8 +340,12 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	}, teatest.WithDuration(2*time.Second))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
+	// The verbose screen placeholder string was replaced by a real
+	// verbose.Model.View() in 1f (same class of adaptation as PR1e's
+	// "run screen" -> "no run yet" fix) -- its idle state (no test
+	// selected yet) is what actually appears here.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
-		return bytes.Contains(bts, []byte("verbose screen"))
+		return bytes.Contains(bts, []byte("no test selected"))
 	}, teatest.WithDuration(2*time.Second))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
@@ -584,6 +600,283 @@ func TestModel_LiveResultsFlow_SelectRunUpdateComplete(t *testing.T) {
 	handle.events <- pyshim.Event{Event: pyshim.EventRunEnd, Passed: 1}
 	handle.closeEvents()
 
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("completed:"))
+	}, teatest.WithDuration(2*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
+	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+}
+
+// runningModel drives readyModel through a full run start and returns the
+// resulting Model, already on ScreenRun with runScreen.State() ==
+// StateRunning -- saving every verbose/rerun-failed test from repeating the
+// select+run dance.
+func runningModel(t *testing.T, runner TestRunner) Model {
+	t.Helper()
+	m := readyModel(runner)
+	m, cmd := pressRune(m, 'r')
+	started, ok := cmd().(runStartedMsg)
+	if !ok {
+		t.Fatalf("precondition: 'r' did not dispatch a runStartedMsg")
+	}
+	updated, _ := m.Update(started)
+	return updated.(Model)
+}
+
+// TestModel_OpenDetailKey_OpensVerboseScreenFromRunScreenRow covers "open
+// from run screen (enter on a test row)": pressing enter on the Run screen
+// switches to the Verbose screen showing the currently-selected row's
+// captured detail.
+func TestModel_OpenDetailKey_OpensVerboseScreenFromRunScreenRow(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "app1.tests"},
+		{Event: pyshim.EventStdout, ID: "app1.tests", Data: "captured output\n"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests", Outcome: pyshim.OutcomePass, DurationMs: 7},
+	}})
+	m = updated.(Model)
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.screen != ScreenVerbose {
+		t.Fatalf("screen after enter on the Run screen = %v, want ScreenVerbose", m.screen)
+	}
+	if cmd != nil {
+		t.Fatalf("Update() on enter (open detail) returned a non-nil cmd, want nil (no I/O involved)")
+	}
+
+	view := m.View()
+	if !strings.Contains(view, "captured output") {
+		t.Fatalf("View() after opening detail = %q, want the captured stdout visible", view)
+	}
+}
+
+// TestModel_OpenDetailKey_NoOp_OutsideRunScreen proves enter is only
+// intercepted as "open detail" while ScreenRun is active -- on the
+// Discovery screen it must still reach the tree (its own expand/collapse
+// binding), never accidentally open a stale verbose pane.
+func TestModel_OpenDetailKey_NoOp_OutsideRunScreen(t *testing.T) {
+	m := NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, &fakeTestRunner{})
+	updated, _ := m.Update(treeDiscoveredMsg{tree: smallDiscoveredTree()})
+	m = updated.(Model)
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.screen != ScreenDiscovery {
+		t.Fatalf("screen after enter on the Discovery screen = %v, want ScreenDiscovery (enter must reach the tree, not open-detail)", m.screen)
+	}
+}
+
+// TestModel_BackKey_ReturnsToRunScreenFromVerbose covers "... and back":
+// Esc on the Verbose screen returns to the Run screen.
+func TestModel_BackKey_ReturnsToRunScreenFromVerbose(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "app1.tests"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests", Outcome: pyshim.OutcomePass},
+	}})
+	m = updated.(Model)
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.screen != ScreenVerbose {
+		t.Fatalf("precondition: screen = %v, want ScreenVerbose", m.screen)
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.screen != ScreenRun {
+		t.Fatalf("screen after esc on the Verbose screen = %v, want ScreenRun", m.screen)
+	}
+}
+
+// runToTerminalWithMixedResults drives m through a run that reaches
+// StateCompleted with 1 pass and 1 fail, returning the updated Model.
+func runToTerminalWithMixedResults(t *testing.T, m Model) Model {
+	t.Helper()
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_a"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests.FooTest.test_a", Outcome: pyshim.OutcomePass},
+		{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_b"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests.FooTest.test_b", Outcome: pyshim.OutcomeFail},
+		{Event: pyshim.EventRunEnd, Passed: 1, Failed: 1},
+	}})
+	m = updated.(Model)
+	updated, _ = m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Closed: true})
+	return updated.(Model)
+}
+
+// TestModel_RerunFailedKey_BuildsFailedSetAndDispatchesNewRun covers task
+// 1f.2: after a terminal state with mixed results, pressing the
+// rerun-failed key issues a brand-new run (fresh generation) selecting only
+// the failed subset.
+func TestModel_RerunFailedKey_BuildsFailedSetAndDispatchesNewRun(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	m = runToTerminalWithMixedResults(t, m)
+	if m.runScreen.State() != runscreen.StateCompleted {
+		t.Fatalf("precondition: runScreen.State() = %v, want StateCompleted", m.runScreen.State())
+	}
+	firstGen := m.runGen
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = updated.(Model)
+	if cmd == nil {
+		t.Fatalf("Update() on rerun-failed with a non-empty failed set returned a nil cmd, want startRunCmd")
+	}
+	if m.runGen == firstGen {
+		t.Fatalf("runGen after rerun-failed = %d, want a fresh generation (!= %d)", m.runGen, firstGen)
+	}
+
+	msg := cmd()
+	started, ok := msg.(runStartedMsg)
+	if !ok {
+		t.Fatalf("cmd() = %T, want runStartedMsg", msg)
+	}
+	if got := runner.lastSelection(); len(got) != 1 || got[0] != "app1.tests.FooTest.test_b" {
+		t.Fatalf("runner.lastSelection() = %v, want only the failed test", got)
+	}
+	if runner.startCount() != 2 {
+		t.Fatalf("runner.startCount() = %d, want 2 (initial run + rerun-failed)", runner.startCount())
+	}
+	_ = started
+}
+
+// TestModel_RerunFailedKey_EmptyFailedSet_NoOpWithStatusNote covers the
+// "empty-failed-set edge (all green -> no-op with a status note)" scenario.
+func TestModel_RerunFailedKey_EmptyFailedSet_NoOpWithStatusNote(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "app1.tests"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests", Outcome: pyshim.OutcomePass},
+		{Event: pyshim.EventRunEnd, Passed: 1},
+	}})
+	m = updated.(Model)
+	updated, _ = m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Closed: true})
+	m = updated.(Model)
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = updated.(Model)
+	if cmd != nil {
+		t.Fatalf("Update() on rerun-failed with an empty failed set returned a non-nil cmd, want nil (no-op)")
+	}
+	if runner.startCount() != 1 {
+		t.Fatalf("runner.startCount() = %d, want 1 (rerun-failed must not start a run when nothing failed)", runner.startCount())
+	}
+
+	view := m.runView()
+	if !strings.Contains(view, "no failed tests to rerun") {
+		t.Fatalf("runView() after a no-op rerun-failed = %q, want a status note", view)
+	}
+}
+
+// TestModel_RerunFailedKey_NoOp_WhileRunInProgress proves rerun-failed is
+// gated to a terminal state (task 1f.2: "keybinding on the run screen after
+// a terminal state").
+func TestModel_RerunFailedKey_NoOp_WhileRunInProgress(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	if m.runScreen.State() != runscreen.StateRunning {
+		t.Fatalf("precondition: runScreen.State() = %v, want StateRunning", m.runScreen.State())
+	}
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if cmd != nil {
+		t.Fatalf("Update() on rerun-failed while a run is in progress returned a non-nil cmd, want nil")
+	}
+	if runner.startCount() != 1 {
+		t.Fatalf("runner.startCount() = %d, want 1 (rerun-failed must not fire mid-run)", runner.startCount())
+	}
+}
+
+// TestModel_VerboseAndRerunFailedFlow is the full teatest integration flow
+// for 1f: select -> run -> mixed live results -> open detail from the
+// failed row -> back -> rerun-failed re-runs only that test.
+func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+
+	tm := teatest.NewTestModel(
+		t,
+		NewModel(fakeDiscoverer{tree: smallDiscoveredTree()}, runner),
+		teatest.WithInitialTermSize(80, 24),
+	)
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("app1/tests.py"))
+	}, teatest.WithDuration(2*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeySpace})
+	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("running"))
+	}, teatest.WithDuration(2*time.Second))
+
+	handle.events <- pyshim.Event{Event: pyshim.EventSuiteBuilt, Total: 2}
+	handle.events <- pyshim.Event{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_a"}
+	handle.events <- pyshim.Event{Event: pyshim.EventStdout, ID: "app1.tests.FooTest.test_a", Data: "ok output\n"}
+	handle.events <- pyshim.Event{Event: pyshim.EventTestEnd, ID: "app1.tests.FooTest.test_a", Outcome: pyshim.OutcomePass}
+	handle.events <- pyshim.Event{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_b"}
+	handle.events <- pyshim.Event{
+		Event: pyshim.EventTestEnd, ID: "app1.tests.FooTest.test_b",
+		Outcome: pyshim.OutcomeFail, Traceback: "AssertionError: kaboom",
+	}
+	handle.events <- pyshim.Event{Event: pyshim.EventRunEnd, Passed: 1, Failed: 1}
+	handle.closeEvents()
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("completed:"))
+	}, teatest.WithDuration(2*time.Second))
+
+	// Move the cursor down onto the failed row (test_b), then open its
+	// detail. Row 0 is the seeded placeholder for the selected module
+	// ("app1.tests") itself -- selecting the whole module never resolves
+	// that row's own status, since live events arrive keyed by the actual
+	// method ids (see runscreen.Model.upsert's "unknown id" path) -- so
+	// row 1 is test_a and row 2 is test_b.
+	tm.Send(tea.KeyMsg{Type: tea.KeyDown})
+	tm.Send(tea.KeyMsg{Type: tea.KeyDown})
+	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("AssertionError: kaboom"))
+	}, teatest.WithDuration(2*time.Second))
+
+	// Back to the Run screen, then rerun-failed. The rerun needs its own
+	// fresh events channel -- the first run's handle already had its
+	// channel closed to reach the terminal state above.
+	rerunHandle := newFakeRunHandle()
+	runner.setHandle(rerunHandle)
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyEsc})
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("completed:"))
+	}, teatest.WithDuration(2*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("running"))
+	}, teatest.WithDuration(2*time.Second))
+
+	if got := runner.lastSelection(); len(got) != 1 || got[0] != "app1.tests.FooTest.test_b" {
+		t.Fatalf("runner.lastSelection() after rerun-failed = %v, want only the failed test", got)
+	}
+
+	rerunHandle.events <- pyshim.Event{Event: pyshim.EventRunEnd, Passed: 1}
+	rerunHandle.closeEvents()
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
 	}, teatest.WithDuration(2*time.Second))

@@ -13,6 +13,16 @@ type KeyMap struct {
 	PrevScreen  key.Binding
 	RunSelected key.Binding
 	Cancel      key.Binding
+
+	// OpenDetail (only on ScreenRun) opens the verbose detail pane for the
+	// currently-selected run-screen row. Back (only on ScreenVerbose, and
+	// only when the verbose screen isn't mid-search) returns to ScreenRun.
+	// RerunFailed (only on ScreenRun, only once the run has reached a
+	// terminal state) re-runs the previous run's failed/errored/
+	// unexpected_success set as a new run.
+	OpenDetail  key.Binding
+	Back        key.Binding
+	RerunFailed key.Binding
 }
 
 // DefaultKeyMap returns the root model's default key bindings.
@@ -24,6 +34,9 @@ func DefaultKeyMap() KeyMap {
 		PrevScreen:  key.NewBinding(key.WithKeys("shift+tab"), key.WithHelp("shift+tab", "prev screen")),
 		RunSelected: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "run selected")),
 		Cancel:      key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "cancel run")),
+		OpenDetail:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open detail")),
+		Back:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
+		RerunFailed: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "rerun failed")),
 	}
 }
 
@@ -34,5 +47,10 @@ func (k KeyMap) ShortHelp() []key.Binding {
 
 // FullHelp satisfies help.KeyMap.
 func (k KeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{{k.NextScreen, k.PrevScreen}, {k.RunSelected, k.Cancel}, {k.Help, k.Quit}}
+	return [][]key.Binding{
+		{k.NextScreen, k.PrevScreen},
+		{k.RunSelected, k.Cancel},
+		{k.OpenDetail, k.RerunFailed, k.Back},
+		{k.Help, k.Quit},
+	}
 }
