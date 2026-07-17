@@ -41,11 +41,17 @@ func (e *Extracted) Cleanup() error {
 // Extract writes the embedded Python shim source into a fresh temp
 // directory under a randomized package name unique to this run.
 func Extract() (*Extracted, error) {
-	return extractFS(shimFS, shimPackageRoot)
+	return ExtractNamed(shimFS, shimPackageRoot, "runnershim")
 }
 
-func extractFS(fsys fs.FS, root string) (*Extracted, error) {
-	pkgName, err := randomPackageName()
+// ExtractNamed writes fsys's tree rooted at root into a fresh temp
+// directory under a randomized "<prefix>_<hex>" package name. This
+// generalizes Extract() so other packages needing the same embed+extract
+// pattern (e.g. internal/discovery's standalone ast-scan script -- see
+// design: "reuses the extraction mechanism") don't duplicate it under a
+// different prefix.
+func ExtractNamed(fsys fs.FS, root, prefix string) (*Extracted, error) {
+	pkgName, err := randomPackageName(prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -70,13 +76,13 @@ func extractFS(fsys fs.FS, root string) (*Extracted, error) {
 	}, nil
 }
 
-// randomPackageName returns "runnershim_<16 hex chars>".
-func randomPackageName() (string, error) {
+// randomPackageName returns "<prefix>_<16 hex chars>".
+func randomPackageName(prefix string) (string, error) {
 	buf := make([]byte, 8)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("pyshim: generate random package suffix: %w", err)
 	}
-	return "runnershim_" + hex.EncodeToString(buf), nil
+	return prefix + "_" + hex.EncodeToString(buf), nil
 }
 
 // copyFSTree recursively copies every file under root in fsys into

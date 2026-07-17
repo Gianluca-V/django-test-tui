@@ -104,6 +104,51 @@ func TestExtract_CleanupRemovesTheTempDir(t *testing.T) {
 	}
 }
 
+func TestExtractNamed_UsesGivenPrefixInsteadOfRunnershim(t *testing.T) {
+	// internal/discovery reuses this same embed+extract mechanism for its
+	// standalone ast-scan script (design: "reuses the extraction
+	// mechanism"), under its own prefix -- never "runnershim_".
+	ext, err := ExtractNamed(shimFS, shimPackageRoot, "astscan")
+	if err != nil {
+		t.Fatalf("ExtractNamed() error = %v", err)
+	}
+	defer ext.Cleanup()
+
+	if !strings.HasPrefix(ext.PackageName, "astscan_") {
+		t.Errorf("PackageName = %q, want prefix %q", ext.PackageName, "astscan_")
+	}
+	if ext.PackageName == "astscan_" {
+		t.Errorf("PackageName has no random suffix: %q", ext.PackageName)
+	}
+
+	pkgDir := filepath.Join(ext.Dir, ext.PackageName)
+	info, err := os.Stat(pkgDir)
+	if err != nil {
+		t.Fatalf("extracted package dir missing: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%s is not a directory", pkgDir)
+	}
+}
+
+func TestExtractNamed_TwoCallsWithSamePrefixProduceDifferentNames(t *testing.T) {
+	ext1, err := ExtractNamed(shimFS, shimPackageRoot, "astscan")
+	if err != nil {
+		t.Fatalf("ExtractNamed() #1 error = %v", err)
+	}
+	defer ext1.Cleanup()
+
+	ext2, err := ExtractNamed(shimFS, shimPackageRoot, "astscan")
+	if err != nil {
+		t.Fatalf("ExtractNamed() #2 error = %v", err)
+	}
+	defer ext2.Cleanup()
+
+	if ext1.PackageName == ext2.PackageName {
+		t.Errorf("two ExtractNamed() calls produced the same package name %q; must be unique per run", ext1.PackageName)
+	}
+}
+
 func TestExtract_DirIsWhatPYTHONPATHShouldPrepend(t *testing.T) {
 	// The design is explicit: PYTHONPATH must be prepended with the temp
 	// directory CONTAINING the randomized package, never the bare package
