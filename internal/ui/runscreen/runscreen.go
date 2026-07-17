@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -66,6 +67,40 @@ func (s Status) isTerminal() bool {
 	return s != StatusPending && s != StatusRunning
 }
 
+// Label returns a human-readable status name for the verbose detail pane's
+// header -- distinct from glyph(), which renders the bracketed run-screen
+// row marker (e.g. "[PASS]").
+func (s Status) Label() string {
+	switch s {
+	case StatusPending:
+		return "PENDING"
+	case StatusRunning:
+		return "RUNNING"
+	case StatusPass:
+		return "PASS"
+	case StatusFail:
+		return "FAIL"
+	case StatusError:
+		return "ERROR"
+	case StatusSkip:
+		return "SKIP"
+	case StatusExpectedFailure:
+		return "EXPECTED_FAILURE"
+	case StatusUnexpectedSuccess:
+		return "UNEXPECTED_SUCCESS"
+	default:
+		return "?"
+	}
+}
+
+// isFailure reports whether s belongs to the rerun-failed failure set:
+// failed, errored, or unexpected_success (see design: "builds the
+// failed-set selection (failed/errored/unexpected_success)"). skip and
+// expected_failure are deliberately excluded -- they are not failures.
+func (s Status) isFailure() bool {
+	return s == StatusFail || s == StatusError || s == StatusUnexpectedSuccess
+}
+
 // State is the run screen's overall lifecycle state.
 type State int
 
@@ -78,6 +113,14 @@ const (
 	StateCancelled
 	StateIncomplete
 )
+
+// IsTerminal reports whether s is a final run lifecycle state (not Idle or
+// Running). Actions that only make sense once a run has finished --
+// rerun-failed, most notably -- gate on this (task 1f.2: "keybinding on the
+// run screen after a terminal state").
+func (s State) IsTerminal() bool {
+	return s != StateIdle && s != StateRunning
+}
 
 // Row is one test's live status, in selection (or first-seen) order.
 type Row struct {
@@ -95,6 +138,39 @@ type Counts struct {
 	Skipped             int
 	ExpectedFailures    int
 	UnexpectedSuccesses int
+}
+
+// TestDetail is one test's full captured detail, sourced from the same
+// event stream that drives Row status: outcome/duration/traceback, plus
+// stdout/stderr reassembled in stream order from their chunked NDJSON
+// events (capped at 32KB per event, see design: NDJSON transport channel).
+// Captured even for a PASSING test -- verbose-output's core requirement is
+// that pass-case output is never suppressed. This is the source the
+// internal/ui/verbose detail pane renders.
+type TestDetail struct {
+	ID         string
+	Status     Status
+	DurationMs int64
+	Traceback  string
+	Stdout     string
+	Stderr     string
+}
+
+// KeyMap is the run screen's own key bindings: moving the cursor over rows
+// (used to select which row "enter" opens as a verbose detail, see
+// internal/ui's OpenDetail keybinding). Mirrors the tree component's own
+// KeyMap pattern.
+type KeyMap struct {
+	Up   key.Binding
+	Down key.Binding
+}
+
+// DefaultKeyMap returns the run screen's default key bindings.
+func DefaultKeyMap() KeyMap {
+	return KeyMap{
+		Up:   key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
+		Down: key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
+	}
 }
 
 // EventBatchMsg is produced by WaitForEvents: a drained batch of decoded
@@ -120,11 +196,19 @@ type CancelRequestedMsg struct {
 
 // Model is the run screen's Bubble Tea sub-model.
 type Model struct {
+	keys KeyMap
+
 	gen    int
 	events <-chan pyshim.Event
 
-	rows  []Row
-	index map[string]int
+	rows   []Row
+	index  map[string]int
+	cursor int
+
+	// details accumulates per-test capture (TestDetail) alongside rows, as
+	// the same events fold in -- the internal/ui/verbose detail pane reads
+	// this via Detail(id). Keyed by the same dotted-path id as rows/index.
+	details map[string]*TestDetail
 
 	seededTotal int
 	total       int
@@ -143,9 +227,11 @@ type Model struct {
 // previously-unknown ids arrive. events is the channel WaitForEvents drains.
 func New(selection []string, gen int, events <-chan pyshim.Event) Model {
 	m := Model{
+		keys:        DefaultKeyMap(),
 		gen:         gen,
 		events:      events,
 		index:       make(map[string]int, len(selection)),
+		details:     make(map[string]*TestDetail, len(selection)),
 		seededTotal: len(selection),
 		state:       StateRunning,
 		spinner:     spinner.New(spinner.WithSpinner(spinner.MiniDot)),
@@ -195,6 +281,42 @@ func (m Model) Completed() int {
 		}
 	}
 	return n
+}
+
+// Detail returns the full captured detail for id -- outcome, duration,
+// traceback, and reassembled stdout/stderr -- and whether anything has
+// been captured for it yet. ok is false for an id no event has ever
+// touched (e.g. a row that was seeded from the selection but never
+// started).
+func (m Model) Detail(id string) (TestDetail, bool) {
+	d, ok := m.details[id]
+	if !ok {
+		return TestDetail{}, false
+	}
+	return *d, true
+}
+
+// SelectedID returns the id of the row currently under the cursor, or ""
+// if there are no rows (including the zero-value Model).
+func (m Model) SelectedID() string {
+	if m.cursor < 0 || m.cursor >= len(m.rows) {
+		return ""
+	}
+	return m.rows[m.cursor].ID
+}
+
+// FailedIDs returns the ids of every row in the rerun-failed failure set
+// (failed, errored, or unexpected_success -- see Status.isFailure), in row
+// order. Returns nil (len 0) when every row is green, which callers treat
+// as the "nothing to rerun" edge case.
+func (m Model) FailedIDs() []string {
+	var ids []string
+	for _, r := range m.rows {
+		if r.Status.isFailure() {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
 }
 
 // SpinnerTick returns the tea.Cmd that starts the spinner animation.
@@ -273,6 +395,19 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
+
+	case tea.KeyMsg:
+		switch {
+		case key.Matches(msg, m.keys.Up):
+			if m.cursor > 0 {
+				m.cursor--
+			}
+		case key.Matches(msg, m.keys.Down):
+			if m.cursor < len(m.rows)-1 {
+				m.cursor++
+			}
+		}
+		return m, nil
 	}
 
 	return m, nil
@@ -290,8 +425,23 @@ func (m *Model) applyEvent(ev pyshim.Event) {
 		m.total = ev.Total
 	case pyshim.EventTestStart:
 		m.upsert(ev.ID, StatusRunning, 0)
+		m.detailFor(ev.ID)
+	case pyshim.EventStdout:
+		if d := m.detailFor(ev.ID); d != nil {
+			d.Stdout += ev.Data
+		}
+	case pyshim.EventStderr:
+		if d := m.detailFor(ev.ID); d != nil {
+			d.Stderr += ev.Data
+		}
 	case pyshim.EventTestEnd:
-		m.upsert(ev.ID, statusFromOutcome(ev.Outcome), ev.DurationMs)
+		status := statusFromOutcome(ev.Outcome)
+		m.upsert(ev.ID, status, ev.DurationMs)
+		if d := m.detailFor(ev.ID); d != nil {
+			d.Status = status
+			d.DurationMs = ev.DurationMs
+			d.Traceback = ev.Traceback
+		}
 	case pyshim.EventRunEnd:
 		m.state = StateCompleted
 		m.counts = Counts{
@@ -323,6 +473,24 @@ func (m *Model) upsert(id string, status Status, durationMs int64) {
 	}
 	m.index[id] = len(m.rows)
 	m.rows = append(m.rows, Row{ID: id, Status: status, DurationMs: durationMs})
+}
+
+// detailFor returns the TestDetail record for id, lazily creating it on
+// first access -- this is how stdout/stderr chunks and test_end's
+// outcome/traceback accumulate onto the same record regardless of which
+// event type is the first to reference id. Returns nil for an empty id
+// (guards against a malformed/empty-ID event never surfacing a spurious
+// detail entry).
+func (m *Model) detailFor(id string) *TestDetail {
+	if id == "" {
+		return nil
+	}
+	d, ok := m.details[id]
+	if !ok {
+		d = &TestDetail{ID: id}
+		m.details[id] = d
+	}
+	return d
 }
 
 // finalizeTerminalState resolves the run screen's final State once the
@@ -369,7 +537,12 @@ func (m Model) View() string {
 	var b strings.Builder
 	b.WriteString(m.headerLine())
 	b.WriteString("\n\n")
-	for _, r := range m.rows {
+	for i, r := range m.rows {
+		if i == m.cursor {
+			b.WriteString("> ")
+		} else {
+			b.WriteString("  ")
+		}
 		b.WriteString(r.Status.glyph())
 		b.WriteString(" ")
 		b.WriteString(r.ID)
@@ -399,8 +572,12 @@ func (m Model) headerLine() string {
 }
 
 func (m Model) footerLine() string {
-	if m.state == StateRunning {
+	switch {
+	case m.state == StateRunning:
 		return "press c to cancel\n"
+	case m.state.IsTerminal():
+		return "press enter to inspect a test, f to rerun failed\n"
+	default:
+		return ""
 	}
-	return ""
 }
