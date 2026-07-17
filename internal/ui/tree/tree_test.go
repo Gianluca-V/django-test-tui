@@ -321,6 +321,48 @@ func TestModel_VisibleRows_WindowBoundedRegardlessOfOffset(t *testing.T) {
 	}
 }
 
+func TestModel_SetHeight_ReclampsOffsetAroundCursor(t *testing.T) {
+	tr := syntheticTree(3, 2, 4) // 33 nodes total
+	m := New(tr, 5)
+
+	for i := 0; i < 10; i++ {
+		m = down(m)
+	}
+	if m.Cursor() != 10 {
+		t.Fatalf("Cursor() = %d, want 10", m.Cursor())
+	}
+	rows := m.VisibleRows()
+	if len(rows) != 5 {
+		t.Fatalf("VisibleRows() len = %d, want 5 before resize", len(rows))
+	}
+	if rows[len(rows)-1].ID != m.flat[m.cursor].id {
+		t.Fatalf("cursor row not within the pre-resize window: last visible=%q, cursor row=%q", rows[len(rows)-1].ID, m.flat[m.cursor].id)
+	}
+
+	// Shrinking the window must keep the cursor visible.
+	m = m.SetHeight(2)
+	rows = m.VisibleRows()
+	if len(rows) != 2 {
+		t.Fatalf("VisibleRows() len = %d, want 2 after SetHeight(2)", len(rows))
+	}
+	cursorVisible := false
+	for _, r := range rows {
+		if r.ID == m.flat[m.cursor].id {
+			cursorVisible = true
+		}
+	}
+	if !cursorVisible {
+		t.Fatalf("cursor row %q not visible after shrinking the window, rows=%+v", m.flat[m.cursor].id, rows)
+	}
+
+	// Growing the window must reveal more rows, still containing the cursor.
+	m = m.SetHeight(33)
+	rows = m.VisibleRows()
+	if len(rows) != 33 {
+		t.Fatalf("VisibleRows() len = %d, want 33 (whole tree) after SetHeight(33)", len(rows))
+	}
+}
+
 func rowsByID(rows []Row) map[string]Row {
 	out := make(map[string]Row, len(rows))
 	for _, r := range rows {

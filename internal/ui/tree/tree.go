@@ -163,6 +163,16 @@ func (m Model) Cursor() int {
 	return m.cursor
 }
 
+// SetHeight updates the visible window height -- e.g. in response to a
+// tea.WindowSizeMsg at the root model -- and re-clamps the scroll offset
+// so the cursor stays within the (possibly now smaller or larger) window.
+// It never touches the tree structure or triggers a rebuildFlat.
+func (m Model) SetHeight(h int) Model {
+	m.height = h
+	m.clampOffset()
+	return m
+}
+
 // VisibleRows returns the currently-windowed slice of rows -- at most
 // height rows, starting at the current scroll offset. This is the only
 // rendering entry point: it never walks the full tree, only the
