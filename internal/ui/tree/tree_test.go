@@ -1,0 +1,330 @@
+package tree
+
+import (
+	"fmt"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/gianluca-v/django-test-tui/internal/discovery"
+)
+
+// smallFixtureTree returns a two-module tree with a mix of class/method
+// depth, used by the behavior tests below:
+//
+//	app1.tests               (module)
+//	  app1.tests.FooTest      (class)
+//	    app1.tests.FooTest.test_a  (method)
+//	    app1.tests.FooTest.test_b  (method)
+//	app2.tests                (module)
+//	  app2.tests.BarTest      (class)
+//	    app2.tests.BarTest.test_c  (method)
+func smallFixtureTree() discovery.Tree {
+	return discovery.Tree{
+		Modules: []discovery.ModuleNode{
+			{
+				ID:   "app1.tests",
+				Path: "app1/tests.py",
+				Classes: []discovery.ClassNode{
+					{
+						ID:   "app1.tests.FooTest",
+						Name: "FooTest",
+						Methods: []discovery.MethodNode{
+							{ID: "app1.tests.FooTest.test_a", Name: "test_a"},
+							{ID: "app1.tests.FooTest.test_b", Name: "test_b"},
+						},
+					},
+				},
+			},
+			{
+				ID:   "app2.tests",
+				Path: "app2/tests.py",
+				Classes: []discovery.ClassNode{
+					{
+						ID:   "app2.tests.BarTest",
+						Name: "BarTest",
+						Methods: []discovery.MethodNode{
+							{ID: "app2.tests.BarTest.test_c", Name: "test_c"},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// syntheticTree builds a tree with exactly modules*classesPerModule*
+// methodsPerClass method (test) nodes, using the same dotted id scheme
+// discovery.ParseScanJSON validates.
+func syntheticTree(modules, classesPerModule, methodsPerClass int) discovery.Tree {
+	t := discovery.Tree{}
+	for mi := 0; mi < modules; mi++ {
+		modID := fmt.Sprintf("app%d.tests", mi)
+		mod := discovery.ModuleNode{ID: modID, Path: fmt.Sprintf("app%d/tests.py", mi)}
+		for ci := 0; ci < classesPerModule; ci++ {
+			clsID := fmt.Sprintf("%s.Class%d", modID, ci)
+			cls := discovery.ClassNode{ID: clsID, Name: fmt.Sprintf("Class%d", ci)}
+			for mti := 0; mti < methodsPerClass; mti++ {
+				methID := fmt.Sprintf("%s.test_%d", clsID, mti)
+				cls.Methods = append(cls.Methods, discovery.MethodNode{ID: methID, Name: fmt.Sprintf("test_%d", mti)})
+			}
+			mod.Classes = append(mod.Classes, cls)
+		}
+		t.Modules = append(t.Modules, mod)
+	}
+	return t
+}
+
+func down(m Model) Model {
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	return m
+}
+
+func up(m Model) Model {
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	return m
+}
+
+func toggleCollapse(m Model) Model {
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	return m
+}
+
+func toggleSelect(m Model) Model {
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	return m
+}
+
+func TestNew_FlattensAllExpandedByDefault(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+
+	rows := m.VisibleRows()
+
+	wantIDs := []string{
+		"app1.tests",
+		"app1.tests.FooTest",
+		"app1.tests.FooTest.test_a",
+		"app1.tests.FooTest.test_b",
+		"app2.tests",
+		"app2.tests.BarTest",
+		"app2.tests.BarTest.test_c",
+	}
+	if len(rows) != len(wantIDs) {
+		t.Fatalf("VisibleRows() len = %d, want %d (rows=%+v)", len(rows), len(wantIDs), rows)
+	}
+	for i, id := range wantIDs {
+		if rows[i].ID != id {
+			t.Errorf("rows[%d].ID = %q, want %q", i, rows[i].ID, id)
+		}
+	}
+	if rows[0].Depth != 0 || rows[1].Depth != 1 || rows[2].Depth != 2 {
+		t.Errorf("unexpected depths: module=%d class=%d method=%d", rows[0].Depth, rows[1].Depth, rows[2].Depth)
+	}
+	if rows[0].Kind != KindModule || rows[1].Kind != KindClass || rows[2].Kind != KindMethod {
+		t.Errorf("unexpected kinds: %v %v %v", rows[0].Kind, rows[1].Kind, rows[2].Kind)
+	}
+}
+
+func TestModel_CursorMovement(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+
+	if m.Cursor() != 0 {
+		t.Fatalf("initial Cursor() = %d, want 0", m.Cursor())
+	}
+
+	m = down(m)
+	if m.Cursor() != 1 {
+		t.Fatalf("after down, Cursor() = %d, want 1", m.Cursor())
+	}
+
+	m = up(m)
+	if m.Cursor() != 0 {
+		t.Fatalf("after up, Cursor() = %d, want 0", m.Cursor())
+	}
+
+	// Up at the top must clamp, not go negative.
+	m = up(m)
+	if m.Cursor() != 0 {
+		t.Fatalf("up at top, Cursor() = %d, want clamped to 0", m.Cursor())
+	}
+
+	// Down past the bottom must clamp at len(flat)-1 (7 rows total: 0..6).
+	for i := 0; i < 20; i++ {
+		m = down(m)
+	}
+	if m.Cursor() != 6 {
+		t.Fatalf("down past bottom, Cursor() = %d, want clamped to 6", m.Cursor())
+	}
+}
+
+func TestModel_ToggleCollapse_ModuleHidesAndRevealsChildren(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+
+	// Cursor starts on the first module row (app1.tests).
+	m = toggleCollapse(m)
+
+	rows := m.VisibleRows()
+	wantIDs := []string{
+		"app1.tests",
+		"app2.tests",
+		"app2.tests.BarTest",
+		"app2.tests.BarTest.test_c",
+	}
+	if len(rows) != len(wantIDs) {
+		t.Fatalf("after collapsing app1.tests, VisibleRows() len = %d, want %d (rows=%+v)", len(rows), len(wantIDs), rows)
+	}
+	for i, id := range wantIDs {
+		if rows[i].ID != id {
+			t.Errorf("rows[%d].ID = %q, want %q", i, rows[i].ID, id)
+		}
+	}
+	if !rows[0].Collapsed {
+		t.Errorf("rows[0].Collapsed = false, want true after toggling")
+	}
+
+	// Toggle again to re-expand.
+	m = toggleCollapse(m)
+	rows = m.VisibleRows()
+	if len(rows) != 7 {
+		t.Fatalf("after re-expanding app1.tests, VisibleRows() len = %d, want 7", len(rows))
+	}
+	if rows[0].Collapsed {
+		t.Errorf("rows[0].Collapsed = true, want false after re-expanding")
+	}
+}
+
+func TestModel_ToggleCollapse_ClassHidesMethods(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+	m = down(m) // cursor -> app1.tests.FooTest (class row)
+
+	m = toggleCollapse(m)
+
+	rows := m.VisibleRows()
+	wantIDs := []string{
+		"app1.tests",
+		"app1.tests.FooTest",
+		"app2.tests",
+		"app2.tests.BarTest",
+		"app2.tests.BarTest.test_c",
+	}
+	if len(rows) != len(wantIDs) {
+		t.Fatalf("after collapsing FooTest, VisibleRows() len = %d, want %d (rows=%+v)", len(rows), len(wantIDs), rows)
+	}
+	for i, id := range wantIDs {
+		if rows[i].ID != id {
+			t.Errorf("rows[%d].ID = %q, want %q", i, rows[i].ID, id)
+		}
+	}
+}
+
+func TestModel_ToggleCollapse_MethodIsNoOp(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+	m = down(m) // FooTest (class)
+	m = down(m) // test_a (method, leaf)
+
+	before := m.VisibleRows()
+	m = toggleCollapse(m)
+	after := m.VisibleRows()
+
+	if len(before) != len(after) {
+		t.Fatalf("toggling a leaf method changed row count: before=%d after=%d", len(before), len(after))
+	}
+	for i := range before {
+		if before[i].ID != after[i].ID {
+			t.Errorf("row %d ID changed after no-op toggle: %q -> %q", i, before[i].ID, after[i].ID)
+		}
+	}
+}
+
+func TestModel_ToggleSelect_MethodPropagatesTriStateUpward(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+	m = down(m) // FooTest (class)
+	m = down(m) // test_a (method)
+
+	m = toggleSelect(m)
+
+	rows := m.VisibleRows()
+	byID := rowsByID(rows)
+
+	if byID["app1.tests.FooTest.test_a"].Sel != Selected {
+		t.Fatalf("test_a Sel = %v, want Selected", byID["app1.tests.FooTest.test_a"].Sel)
+	}
+	if byID["app1.tests.FooTest.test_b"].Sel != Unselected {
+		t.Fatalf("test_b Sel = %v, want Unselected (untouched sibling)", byID["app1.tests.FooTest.test_b"].Sel)
+	}
+	if byID["app1.tests.FooTest"].Sel != Partial {
+		t.Fatalf("FooTest Sel = %v, want Partial (one of two methods selected)", byID["app1.tests.FooTest"].Sel)
+	}
+	if byID["app1.tests"].Sel != Partial {
+		t.Fatalf("app1.tests Sel = %v, want Partial (propagates through class to module)", byID["app1.tests"].Sel)
+	}
+	if byID["app2.tests"].Sel != Unselected {
+		t.Fatalf("app2.tests Sel = %v, want Unselected (untouched sibling module)", byID["app2.tests"].Sel)
+	}
+
+	// Select the sibling method too -> class and module become fully Selected.
+	m = down(m) // test_b
+	m = toggleSelect(m)
+
+	rows = m.VisibleRows()
+	byID = rowsByID(rows)
+	if byID["app1.tests.FooTest"].Sel != Selected {
+		t.Fatalf("FooTest Sel = %v, want Selected once both methods selected", byID["app1.tests.FooTest"].Sel)
+	}
+	if byID["app1.tests"].Sel != Selected {
+		t.Fatalf("app1.tests Sel = %v, want Selected once its only class is fully selected", byID["app1.tests"].Sel)
+	}
+}
+
+func TestModel_ToggleSelect_ModuleSelectsAllDescendants(t *testing.T) {
+	m := New(smallFixtureTree(), 10)
+
+	m = toggleSelect(m) // select app1.tests (module, cursor starts there)
+
+	rows := m.VisibleRows()
+	byID := rowsByID(rows)
+	for _, id := range []string{"app1.tests", "app1.tests.FooTest", "app1.tests.FooTest.test_a", "app1.tests.FooTest.test_b"} {
+		if byID[id].Sel != Selected {
+			t.Errorf("%s Sel = %v, want Selected after selecting the module", id, byID[id].Sel)
+		}
+	}
+	if byID["app2.tests"].Sel != Unselected {
+		t.Errorf("app2.tests Sel = %v, want Unselected (different module)", byID["app2.tests"].Sel)
+	}
+
+	// Toggling the (now fully-Selected) module again must clear the whole subtree.
+	m = toggleSelect(m)
+	rows = m.VisibleRows()
+	byID = rowsByID(rows)
+	for _, id := range []string{"app1.tests", "app1.tests.FooTest", "app1.tests.FooTest.test_a", "app1.tests.FooTest.test_b"} {
+		if byID[id].Sel != Unselected {
+			t.Errorf("%s Sel = %v, want Unselected after deselecting the module", id, byID[id].Sel)
+		}
+	}
+}
+
+func TestModel_VisibleRows_WindowBoundedRegardlessOfOffset(t *testing.T) {
+	tr := syntheticTree(3, 2, 4) // 3 modules, 2 classes, 4 methods -> 3+6+24 = 33 nodes
+	m := New(tr, 5)
+
+	rows := m.VisibleRows()
+	if len(rows) != 5 {
+		t.Fatalf("VisibleRows() len = %d, want height 5", len(rows))
+	}
+
+	for i := 0; i < 10; i++ {
+		m = down(m)
+	}
+	rows = m.VisibleRows()
+	if len(rows) != 5 {
+		t.Fatalf("after scrolling, VisibleRows() len = %d, want height 5", len(rows))
+	}
+}
+
+func rowsByID(rows []Row) map[string]Row {
+	out := make(map[string]Row, len(rows))
+	for _, r := range rows {
+		out[r.ID] = r
+	}
+	return out
+}
