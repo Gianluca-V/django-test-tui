@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
@@ -251,6 +252,56 @@ func TestRun_StderrRingBufferCapturesRawBytes(t *testing.T) {
 	snap := string(r.StderrSnapshot())
 	if want := "ModuleNotFoundError"; !containsSubstring(snap, want) {
 		t.Fatalf("StderrSnapshot() = %q, want it to contain %q", snap, want)
+	}
+}
+
+func TestRun_WatchContext_CancelsOnContextDone(t *testing.T) {
+	stdout := newBlockingReadCloser()
+	stderr := newBlockingReadCloser()
+	fc := &fakeCancelable{}
+
+	r := newRun(stdout, stderr, fc.cancel, &fakeProcessHandle{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r.WatchContext(ctx)
+
+	assertNotYetClosed(t, r.Done(), "before context cancellation")
+
+	cancel()
+
+	deadline := time.After(2 * time.Second)
+	for fc.callCount() == 0 {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for context cancellation to dispatch Cancel()")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	stdout.release()
+	stderr.release()
+	waitFor(t, r.Done(), 2*time.Second, "run Done() after context-triggered cancel")
+}
+
+func TestRun_WatchContext_DoesNotCancelOnNaturalCompletion(t *testing.T) {
+	stdout := newBlockingReadCloser()
+	stderr := newBlockingReadCloser()
+	fc := &fakeCancelable{}
+
+	r := newRun(stdout, stderr, fc.cancel, &fakeProcessHandle{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.WatchContext(ctx)
+
+	stdout.release()
+	stderr.release()
+	waitFor(t, r.Done(), 2*time.Second, "run Done() on natural completion")
+
+	// Give the WatchContext goroutine a moment to have observed Done()
+	// (it selects on ctx.Done() vs r.Done(); Done() should win here since
+	// ctx is never cancelled).
+	time.Sleep(20 * time.Millisecond)
+	if fc.callCount() != 0 {
+		t.Fatalf("cancel dispatched %d times on natural completion, want 0", fc.callCount())
 	}
 }
 

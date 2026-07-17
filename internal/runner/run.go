@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -110,6 +111,22 @@ func (r *Run) Done() <-chan struct{} { return r.done }
 // ring buffer (last stderrRingCapacity bytes), used only by the
 // failure-signature heuristic -- never protocol data.
 func (r *Run) StderrSnapshot() []byte { return r.stderrBuf.Snapshot() }
+
+// WatchContext implements the "context cancel -> killTree" half of the
+// cancellation flow (see design: Concurrency & cancellation): it starts a
+// goroutine that calls Cancel() once ctx is done. The goroutine exits as
+// soon as either ctx is cancelled (after dispatching Cancel) or the run
+// reaches Done() on its own, whichever happens first -- it never leaks
+// past the run's lifetime.
+func (r *Run) WatchContext(ctx context.Context) {
+	go func() {
+		select {
+		case <-ctx.Done():
+			r.Cancel()
+		case <-r.done:
+		}
+	}()
+}
 
 // Cancel dispatches the process-tree kill exactly once, regardless of how
 // many times it is called. It does not wait for Done(): callers must wait
