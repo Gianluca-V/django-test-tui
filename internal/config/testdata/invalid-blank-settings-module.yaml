@@ -1,0 +1,2 @@
+django:
+  settings_module: "has a space"

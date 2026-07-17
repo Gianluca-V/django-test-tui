@@ -1,0 +1,4 @@
+project:
+  path: "."
+djago:
+  settings_module: "typo.in.the.block.name"

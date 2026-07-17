@@ -1,0 +1,189 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func readTestdata(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatalf("read testdata/%s: %v", name, err)
+	}
+	return data
+}
+
+func TestParseProjectConfig_ValidFullConfig(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-full.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if cfg.Project.Path != "." {
+		t.Errorf("Project.Path = %q, want %q", cfg.Project.Path, ".")
+	}
+	if cfg.Django.SettingsModule != "fixtureproj.settings" {
+		t.Errorf("Django.SettingsModule = %q, want %q", cfg.Django.SettingsModule, "fixtureproj.settings")
+	}
+	if cfg.Interpreter.Path != "/custom/venv/bin/python" {
+		t.Errorf("Interpreter.Path = %q, want %q", cfg.Interpreter.Path, "/custom/venv/bin/python")
+	}
+}
+
+func TestParseProjectConfig_ValidPartialConfig(t *testing.T) {
+	// Triangulation: only one of the three optional blocks present --
+	// every field is independently optional, not an all-or-nothing
+	// struct.
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-project-only.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if cfg.Project.Path != "../other-project" {
+		t.Errorf("Project.Path = %q, want %q", cfg.Project.Path, "../other-project")
+	}
+	if cfg.Django.SettingsModule != "" {
+		t.Errorf("Django.SettingsModule = %q, want empty", cfg.Django.SettingsModule)
+	}
+	if cfg.Interpreter.Path != "" {
+		t.Errorf("Interpreter.Path = %q, want empty", cfg.Interpreter.Path)
+	}
+}
+
+func TestParseProjectConfig_EmptyContentUsesDefaults(t *testing.T) {
+	cfg, err := ParseProjectConfig([]byte(""))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if cfg != (ProjectConfig{}) {
+		t.Errorf("ParseProjectConfig(\"\") = %+v, want zero value", cfg)
+	}
+}
+
+func TestParseProjectConfig_RejectsUnknownField(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-unknown-field.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want error for unknown field 'djago'")
+	}
+}
+
+func TestParseProjectConfig_RejectsSettingsModuleWithWhitespace(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-blank-settings-module.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want validation error")
+	}
+	if !strings.Contains(err.Error(), "django.settings_module") {
+		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+}
+
+func TestParseProjectConfig_RejectsWhitespaceOnlyProjectPath(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-whitespace-project-path.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want validation error")
+	}
+	if !strings.Contains(err.Error(), "project.path") {
+		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+}
+
+func TestParseProjectConfig_RejectsMalformedYAML(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "malformed.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want error for malformed YAML")
+	}
+}
+
+func TestLoadProjectConfig_MissingFileUsesDefaults(t *testing.T) {
+	cfg, err := LoadProjectConfig(filepath.Join(t.TempDir(), "runner.yaml"))
+	if err != nil {
+		t.Fatalf("LoadProjectConfig() error = %v", err)
+	}
+	if cfg != (ProjectConfig{}) {
+		t.Errorf("LoadProjectConfig(missing) = %+v, want zero value", cfg)
+	}
+}
+
+func TestLoadProjectConfig_ExistingValidFile(t *testing.T) {
+	cfg, err := LoadProjectConfig(filepath.Join("testdata", "valid-full.yaml"))
+	if err != nil {
+		t.Fatalf("LoadProjectConfig() error = %v", err)
+	}
+	if cfg.Django.SettingsModule != "fixtureproj.settings" {
+		t.Errorf("Django.SettingsModule = %q, want %q", cfg.Django.SettingsModule, "fixtureproj.settings")
+	}
+}
+
+func TestLoadProjectConfig_ExistingInvalidFilePropagatesError(t *testing.T) {
+	_, err := LoadProjectConfig(filepath.Join("testdata", "invalid-unknown-field.yaml"))
+	if err == nil {
+		t.Fatal("LoadProjectConfig() error = nil, want validation error to propagate")
+	}
+}
+
+func TestMergePersonal_OverridesOnlyNonEmptyFields(t *testing.T) {
+	base := ProjectConfig{}
+	base.Project.Path = "."
+	base.Django.SettingsModule = "proj.settings"
+
+	personal := ProjectConfig{}
+	personal.Interpreter.Path = "/home/dev/.venvs/local/bin/python"
+
+	merged := MergePersonal(base, personal)
+
+	if merged.Project.Path != "." {
+		t.Errorf("Project.Path = %q, want unchanged %q", merged.Project.Path, ".")
+	}
+	if merged.Django.SettingsModule != "proj.settings" {
+		t.Errorf("Django.SettingsModule = %q, want unchanged %q", merged.Django.SettingsModule, "proj.settings")
+	}
+	if merged.Interpreter.Path != "/home/dev/.venvs/local/bin/python" {
+		t.Errorf("Interpreter.Path = %q, want personal override applied", merged.Interpreter.Path)
+	}
+}
+
+func TestMergePersonal_PersonalSettingsModuleOverridesBase(t *testing.T) {
+	// Triangulation: a different field overridden, proving Merge isn't
+	// hardcoded to only handle Interpreter.Path.
+	base := ProjectConfig{}
+	base.Django.SettingsModule = "proj.settings.prod"
+
+	personal := ProjectConfig{}
+	personal.Django.SettingsModule = "proj.settings.dev"
+
+	merged := MergePersonal(base, personal)
+
+	if merged.Django.SettingsModule != "proj.settings.dev" {
+		t.Errorf("Django.SettingsModule = %q, want personal override %q", merged.Django.SettingsModule, "proj.settings.dev")
+	}
+}
+
+func TestLoadWithPersonal_MergesBothFiles(t *testing.T) {
+	cfg, err := LoadWithPersonal(
+		filepath.Join("testdata", "valid-full.yaml"),
+		filepath.Join("testdata", "personal-override.yaml"),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithPersonal() error = %v", err)
+	}
+	if cfg.Django.SettingsModule != "fixtureproj.settings" {
+		t.Errorf("Django.SettingsModule = %q, want base value %q preserved", cfg.Django.SettingsModule, "fixtureproj.settings")
+	}
+	if cfg.Interpreter.Path != "/home/dev/.venvs/local/bin/python" {
+		t.Errorf("Interpreter.Path = %q, want personal override applied", cfg.Interpreter.Path)
+	}
+}
+
+func TestLoadWithPersonal_MissingPersonalFileKeepsBaseUnchanged(t *testing.T) {
+	cfg, err := LoadWithPersonal(
+		filepath.Join("testdata", "valid-full.yaml"),
+		filepath.Join(t.TempDir(), "does-not-exist.yaml"),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithPersonal() error = %v", err)
+	}
+	if cfg.Interpreter.Path != "/custom/venv/bin/python" {
+		t.Errorf("Interpreter.Path = %q, want base value unchanged", cfg.Interpreter.Path)
+	}
+}

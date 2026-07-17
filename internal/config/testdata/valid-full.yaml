@@ -1,0 +1,6 @@
+project:
+  path: "."
+django:
+  settings_module: "fixtureproj.settings"
+interpreter:
+  path: "/custom/venv/bin/python"
