@@ -8,15 +8,19 @@ target Django project via PYTHONPATH + ``--testrunner=<pkg>.NDJSONRunner``
 ``capture``/``result``, so those remain importable and unit-testable
 without Django installed.
 
-NOTE (PR1a scope): this module is written to satisfy the design but is
-NOT exercised by this repo's test suite -- Django is not a dependency of
-this Go-tooling repository, and this environment has neither Django nor
-a target Django project available to run it against. It will be
-integration-verified in a later PR once ``internal/runner`` (PR1b) can
-actually spawn ``python manage.py test --testrunner=...`` against a real
-fixture Django project. The event-protocol and capture-pipeline logic it
-delegates to (``result.NDJSONResult``, ``capture.OutputCapture``,
-``protocol.EventEmitter``) IS fully unit-tested (see ../tests/).
+Integration-verified in PR1b (see
+``internal/runner/django_e2e_test.go``): a real venv, real Django
+install, and a minimal fixture project are used to spawn a genuine
+``manage.py test --testrunner=...`` run through this shim end-to-end.
+That verification caught and fixed two real bugs not visible from static
+review alone: (1) the ``--testrunner`` value must include the ``.runner``
+submodule segment explicitly (``pyshim.TestRunnerArg``), since this
+package's ``__init__.py`` deliberately does not re-export ``NDJSONRunner``;
+(2) ``DiscoverRunner.build_suite()`` no longer accepts ``extra_tests`` as a
+second positional argument in modern Django. The event-protocol and
+capture-pipeline logic this module delegates to (``result.NDJSONResult``,
+``capture.OutputCapture``, ``protocol.EventEmitter``) is separately
+unit-tested (see ../tests/) independent of any real Django installation.
 """
 import os
 
@@ -32,6 +36,37 @@ class NDJSONRunner(DiscoverRunner):
     dup'd copy of the real stdout, while redirecting fd 1/2 into the
     capture pipeline for the run's lifetime. Never mutates the target
     project."""
+
+    _ndjson_emitter = None
+    _ndjson_stdout_capture = None
+    _ndjson_stderr_capture = None
+
+    def get_resultclass(self):
+        # NOT `self.resultclass` -- DiscoverRunner.run_suite() builds its
+        # TextTestRunner kwargs from get_resultclass(), not from a
+        # `resultclass` instance attribute (confirmed against a real
+        # Django installation: the base implementation only branches on
+        # `debug_sql`/`pdb` and otherwise returns None, silently ignoring
+        # any `self.resultclass` assignment). While run_tests() has set up
+        # its NDJSON wiring, return a factory that unittest.TextTestRunner
+        # can call with its usual (stream, descriptions, verbosity[,
+        # durations=...]) arguments -- all ignored, since NDJSONResult
+        # sources everything from the emitter/capture pipeline instead.
+        if self._ndjson_emitter is None:
+            return super().get_resultclass()
+
+        emitter = self._ndjson_emitter
+        stdout_capture = self._ndjson_stdout_capture
+        stderr_capture = self._ndjson_stderr_capture
+
+        def make_result(*args, **kwargs):
+            return NDJSONResult(
+                emitter,
+                stdout_capture=stdout_capture,
+                stderr_capture=stderr_capture,
+            )
+
+        return make_result
 
     def run_tests(self, test_labels, extra_tests=None, **kwargs):
         # Reserve a private descriptor for protocol writes before anything
@@ -51,7 +86,18 @@ class NDJSONRunner(DiscoverRunner):
         emitter.emit("run_start")
 
         try:
-            suite = self.build_suite(test_labels, extra_tests)
+            # DiscoverRunner.build_suite() dropped the positional
+            # extra_tests parameter in modern Django (confirmed against a
+            # real installation via the internal/runner end-to-end test --
+            # passing it positionally raises TypeError there). extra_tests
+            # is essentially unused by the normal `manage.py test`
+            # invocation path this shim targets; when a caller does supply
+            # it, append the tests after the fact instead, which works
+            # identically across Django versions.
+            suite = self.build_suite(test_labels)
+            if extra_tests:
+                for test in extra_tests:
+                    suite.addTest(test)
             # suite_built is emitted immediately after build_suite()
             # completes and before setup_databases(), giving the UI an
             # authoritative total once the suite is actually built.
@@ -66,12 +112,13 @@ class NDJSONRunner(DiscoverRunner):
             # The resultclass hook only tracks the current test id for
             # capture tagging and contributes outcome/traceback data; the
             # OS-level capture pipeline is the single mechanism owning
-            # stdout/stderr buffering (see capture.py / result.py).
-            self.resultclass = lambda *args, **kw: NDJSONResult(
-                emitter,
-                stdout_capture=stdout_capture,
-                stderr_capture=stderr_capture,
-            )
+            # stdout/stderr buffering (see capture.py / result.py). Wired
+            # via get_resultclass() above -- see its docstring for why a
+            # plain `self.resultclass = ...` assignment does not work on
+            # modern Django.
+            self._ndjson_emitter = emitter
+            self._ndjson_stdout_capture = stdout_capture
+            self._ndjson_stderr_capture = stderr_capture
 
             result = self.run_suite(suite)
             self.teardown_databases(old_config)
@@ -88,6 +135,9 @@ class NDJSONRunner(DiscoverRunner):
 
             return self.suite_result(suite, result)
         finally:
+            self._ndjson_emitter = None
+            self._ndjson_stdout_capture = None
+            self._ndjson_stderr_capture = None
             stdout_capture.stop()
             stderr_capture.stop()
             ndjson_stream.close()

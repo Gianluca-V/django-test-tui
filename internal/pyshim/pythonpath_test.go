@@ -45,8 +45,17 @@ func TestBuildPYTHONPATH(t *testing.T) {
 }
 
 func TestTestRunnerArg(t *testing.T) {
+	// NDJSONRunner lives in the "runner" submodule, which the package's
+	// __init__.py deliberately does NOT re-export (keeping every other
+	// submodule importable without Django installed -- see
+	// py/runnershim/__init__.py). Django's get_runner() imports
+	// everything but the last dotted segment as a module and getattrs
+	// the last segment, so the value must include ".runner" explicitly:
+	// a bare "<pkg>.NDJSONRunner" would import only the package
+	// __init__, which has no NDJSONRunner attribute (confirmed by the
+	// real-Django end-to-end test in internal/runner).
 	got := TestRunnerArg("runnershim_deadbeef")
-	want := "runnershim_deadbeef.NDJSONRunner"
+	want := "runnershim_deadbeef.runner.NDJSONRunner"
 	if got != want {
 		t.Errorf("TestRunnerArg() = %q, want %q", got, want)
 	}

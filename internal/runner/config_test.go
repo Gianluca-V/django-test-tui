@@ -12,7 +12,7 @@ func TestConfig_Args_FullSuite(t *testing.T) {
 		Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
 	}
 	got := cfg.Args()
-	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.NDJSONRunner", "-v0"}
+	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Args() = %v, want %v", got, want)
 	}
@@ -26,7 +26,7 @@ func TestConfig_Args_WithSelection(t *testing.T) {
 	got := cfg.Args()
 	want := []string{
 		"manage.py", "test",
-		"--testrunner=runnershim_deadbeef.NDJSONRunner", "-v0",
+		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0",
 		"app.tests.TestCase.test_method",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -42,7 +42,7 @@ func TestConfig_Args_MultiSelectionPreservesOrder(t *testing.T) {
 	got := cfg.Args()
 	want := []string{
 		"manage.py", "test",
-		"--testrunner=runnershim_abc.NDJSONRunner", "-v0",
+		"--testrunner=runnershim_abc.runner.NDJSONRunner", "-v0",
 		"app.tests.A", "app.tests.B.test_x",
 	}
 	if !reflect.DeepEqual(got, want) {
