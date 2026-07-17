@@ -112,10 +112,31 @@ func TestLiveResultsE2E_RealDjangoRunThroughFullUIEventPath(t *testing.T) {
 	// a two-test suite can complete between two 50ms polls) -- there is
 	// no guarantee of a redraw after the state that satisfied an
 	// intermediate condition. Waiting once for the true terminal
-	// condition, then asserting the rest via FinalModel's typed state
-	// below, sidesteps that race entirely.
+	// condition -- specific enough (exact pass/fail counts) to double as
+	// the run_end counter assertion -- sidesteps that race entirely.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
-		return bytes.Contains(bts, []byte("completed:"))
+		return bytes.Contains(bts, []byte("completed: 1 passed, 1 failed"))
+	}, teatest.WithDuration(90*time.Second))
+
+	// 1f extension: verbose detail shows the failing test's traceback, and
+	// rerun-failed re-runs only it. Row 0 is expected to be test_fail --
+	// Django's default TestLoader sorts test methods alphabetically
+	// ("test_fail" < "test_pass"), and for a full-suite (empty selection)
+	// run, runscreen.Model.upsert's "unknown id" path appends rows in
+	// test_start arrival order, which follows that same sorted order.
+	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("AssertionError"))
+	}, teatest.WithDuration(10*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyEsc})
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("completed: 1 passed, 1 failed"))
+	}, teatest.WithDuration(10*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("completed: 0 passed, 1 failed"))
 	}, teatest.WithDuration(90*time.Second))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
@@ -126,26 +147,24 @@ func TestLiveResultsE2E_RealDjangoRunThroughFullUIEventPath(t *testing.T) {
 		t.Fatalf("runScreen.State() = %v, want StateCompleted", final.runScreen.State())
 	}
 
+	// After rerun-failed, runScreen is a brand-new Model (fresh generation)
+	// seeded from exactly the failed-set selection -- exactly one row,
+	// still failing (test_fail is deterministically failing, no test-order
+	// dependent side effect makes it pass on rerun).
 	rows := final.runScreen.Rows()
-	var sawPass, sawFail bool
-	for _, r := range rows {
-		switch r.Status {
-		case runscreen.StatusPass:
-			sawPass = true
-		case runscreen.StatusFail:
-			sawFail = true
-		}
+	if len(rows) != 1 || rows[0].Status != runscreen.StatusFail {
+		t.Errorf("after rerun-failed, runScreen.Rows() = %+v, want exactly one StatusFail row (only test_fail re-ran)", rows)
 	}
-	if !sawPass {
-		t.Errorf("runScreen.Rows() = %+v, want at least one StatusPass row (test_pass)", rows)
-	}
-	if !sawFail {
-		t.Errorf("runScreen.Rows() = %+v, want at least one StatusFail row (test_fail)", rows)
+	counts := final.runScreen.Counts()
+	if counts.Passed != 0 || counts.Failed != 1 {
+		t.Errorf("after rerun-failed, runScreen.Counts() = %+v, want Passed=0 Failed=1", counts)
 	}
 
-	counts := final.runScreen.Counts()
-	if counts.Passed != 1 || counts.Failed != 1 {
-		t.Errorf("runScreen.Counts() = %+v, want Passed=1 Failed=1 (run_end counters from the real shim)", counts)
+	// The verbose pane opened earlier is untouched by navigating back
+	// (Esc only switches the active screen, not verboseScreen itself) --
+	// its captured traceback must still be there.
+	if verboseView := final.verboseScreen.View(); !bytes.Contains([]byte(verboseView), []byte("AssertionError")) {
+		t.Errorf("final.verboseScreen.View() = %q, want it to still contain the captured traceback", verboseView)
 	}
 }
 
