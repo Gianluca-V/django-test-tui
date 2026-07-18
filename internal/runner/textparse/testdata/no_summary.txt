@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "manage.py", line 12, in <module>
+    main()
+ModuleNotFoundError: No module named 'django'
