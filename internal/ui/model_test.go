@@ -13,6 +13,8 @@ import (
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
+	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 )
 
@@ -32,19 +34,26 @@ func (f fakeDiscoverer) Discover() (discovery.Tree, error) {
 // on this interface, never internal/runner's concrete *runner.Run, so
 // tests never spawn a real subprocess.
 type fakeRunHandle struct {
-	events chan pyshim.Event
-	done   chan struct{}
+	events   chan pyshim.Event
+	done     chan struct{}
+	fallback chan pyshim.FallbackSignal
 
 	mu          sync.Mutex
 	cancelCalls int
 }
 
 func newFakeRunHandle() *fakeRunHandle {
-	return &fakeRunHandle{events: make(chan pyshim.Event, 16), done: make(chan struct{})}
+	return &fakeRunHandle{
+		events:   make(chan pyshim.Event, 16),
+		done:     make(chan struct{}),
+		fallback: make(chan pyshim.FallbackSignal, 1),
+	}
 }
 
-func (f *fakeRunHandle) Events() <-chan pyshim.Event { return f.events }
-func (f *fakeRunHandle) Done() <-chan struct{}       { return f.done }
+func (f *fakeRunHandle) Events() <-chan pyshim.Event               { return f.events }
+func (f *fakeRunHandle) Done() <-chan struct{}                     { return f.done }
+func (f *fakeRunHandle) Fallback() <-chan pyshim.FallbackSignal    { return f.fallback }
+func (f *fakeRunHandle) triggerFallback(sig pyshim.FallbackSignal) { f.fallback <- sig }
 
 func (f *fakeRunHandle) Cancel() error {
 	f.mu.Lock()
@@ -63,6 +72,24 @@ func (f *fakeRunHandle) cancelCount() int {
 // terminal (reader-goroutines-exited) state.
 func (f *fakeRunHandle) closeEvents() { close(f.events) }
 
+// fakeFallbackHandle is a test double for FallbackHandle -- internal/ui
+// depends only on this interface, never internal/runner's concrete
+// *runner.FallbackRun, so tests never spawn a real subprocess.
+type fakeFallbackHandle struct {
+	done    chan struct{}
+	summary textparse.Summary
+	err     error
+}
+
+func newFakeFallbackHandle(summary textparse.Summary, err error) *fakeFallbackHandle {
+	h := &fakeFallbackHandle{done: make(chan struct{}), summary: summary, err: err}
+	close(h.done)
+	return h
+}
+
+func (f *fakeFallbackHandle) Done() <-chan struct{}              { return f.done }
+func (f *fakeFallbackHandle) Result() (textparse.Summary, error) { return f.summary, f.err }
+
 // fakeTestRunner is a test double for TestRunner -- internal/ui depends
 // only on this interface, never internal/runner's concrete spawn pipeline,
 // so tests never spawn a real subprocess.
@@ -70,8 +97,12 @@ type fakeTestRunner struct {
 	handle RunHandle
 	err    error
 
-	mu          sync.Mutex
-	startedWith [][]string
+	fallbackHandle FallbackHandle
+	fallbackErr    error
+
+	mu                  sync.Mutex
+	startedWith         [][]string
+	startedFallbackWith [][]string
 }
 
 func (f *fakeTestRunner) Start(selection []string) (RunHandle, error) {
@@ -83,6 +114,38 @@ func (f *fakeTestRunner) Start(selection []string) (RunHandle, error) {
 		return nil, f.err
 	}
 	return handle, nil
+}
+
+func (f *fakeTestRunner) StartFallback(selection []string) (FallbackHandle, error) {
+	f.mu.Lock()
+	f.startedFallbackWith = append(f.startedFallbackWith, append([]string(nil), selection...))
+	handle := f.fallbackHandle
+	f.mu.Unlock()
+	if f.fallbackErr != nil {
+		return nil, f.fallbackErr
+	}
+	return handle, nil
+}
+
+func (f *fakeTestRunner) setFallbackHandle(h FallbackHandle) {
+	f.mu.Lock()
+	f.fallbackHandle = h
+	f.mu.Unlock()
+}
+
+func (f *fakeTestRunner) fallbackStartCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.startedFallbackWith)
+}
+
+func (f *fakeTestRunner) lastFallbackSelection() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.startedFallbackWith) == 0 {
+		return nil
+	}
+	return f.startedFallbackWith[len(f.startedFallbackWith)-1]
 }
 
 // setHandle swaps the handle returned by the next Start() call -- used by
@@ -883,4 +946,189 @@ func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
 	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+}
+
+// TestModel_FallbackSignal_TransitionsToFallbackScreen covers the wiring
+// from a RunHandle's Fallback() channel to the fallback confirmation
+// prompt: once waitForFallback delivers a fallbackSignalMsg for the current
+// generation, the root model switches to ScreenFallback showing an active
+// prompt.
+func TestModel_FallbackSignal_TransitionsToFallbackScreen(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+
+	updated, cmd := m.Update(fallbackSignalMsg{gen: m.runGen, signal: pyshim.FallbackSignal{Reason: pyshim.FallbackReasonZeroEvents}})
+	m = updated.(Model)
+
+	if m.screen != ScreenFallback {
+		t.Fatalf("screen after fallbackSignalMsg = %v, want ScreenFallback", m.screen)
+	}
+	if !m.fallbackScreen.Active() || m.fallbackScreen.Phase() != fallback.PhasePrompt {
+		t.Fatalf("fallbackScreen after fallbackSignalMsg: active=%v phase=%v, want active in PhasePrompt", m.fallbackScreen.Active(), m.fallbackScreen.Phase())
+	}
+	if cmd != nil {
+		t.Fatalf("Update(fallbackSignalMsg) returned a non-nil cmd, want nil (no further I/O until the user decides)")
+	}
+}
+
+// TestModel_FallbackSignal_StaleGen_Ignored proves a fallback signal from a
+// superseded/cancelled run's generation is dropped, mirroring
+// runscreen.EventBatchMsg's own Gen guard.
+func TestModel_FallbackSignal_StaleGen_Ignored(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	staleGen := m.runGen - 1
+
+	updated, _ := m.Update(fallbackSignalMsg{gen: staleGen, signal: pyshim.FallbackSignal{Reason: pyshim.FallbackReasonZeroEvents}})
+	m = updated.(Model)
+
+	if m.screen == ScreenFallback || m.fallbackScreen.Active() {
+		t.Fatalf("a stale-gen fallbackSignalMsg activated the fallback screen, want it dropped")
+	}
+}
+
+// fallbackTriggeredModel drives m (already running) through a
+// fallbackSignalMsg, returning the resulting Model on ScreenFallback with
+// an active PhasePrompt fallbackScreen.
+func fallbackTriggeredModel(t *testing.T, m Model, reason pyshim.FallbackReason) Model {
+	t.Helper()
+	updated, _ := m.Update(fallbackSignalMsg{gen: m.runGen, signal: pyshim.FallbackSignal{Reason: reason}})
+	return updated.(Model)
+}
+
+// TestModel_FallbackConfirm_DiscardsLiveResultsAndDispatchesFallbackRun
+// covers the design's "on trigger (c), discard the live results" and the
+// confirm path in general: confirming resets the run screen (discarding
+// whatever was displayed) and issues the degraded re-run through
+// TestRunner.StartFallback with the selection the original run used.
+func TestModel_FallbackConfirm_DiscardsLiveResultsAndDispatchesFallbackRun(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	runner.setFallbackHandle(newFakeFallbackHandle(textparse.Summary{Total: 1, Passed: 1, OK: true}, nil))
+
+	m := readyModel(runner)
+	m, _ = pressRune(m, ' ') // select the whole app1.tests module
+	m, cmd0 := pressRune(m, 'r')
+	started := cmd0().(runStartedMsg)
+	updated0, _ := m.Update(started)
+	m = updated0.(Model)
+	m = runToTerminalWithMixedResults(t, m)
+	if len(m.runScreen.Rows()) == 0 {
+		t.Fatalf("precondition: runScreen has no rows to discard")
+	}
+
+	m = fallbackTriggeredModel(t, m, pyshim.FallbackReasonMalformedThreshold)
+
+	updated, cmd := m.Update(fallback.ConfirmedMsg{})
+	m = updated.(Model)
+
+	if len(m.runScreen.Rows()) != 0 {
+		t.Fatalf("runScreen.Rows() after confirm = %+v, want discarded (empty)", m.runScreen.Rows())
+	}
+	if m.fallbackScreen.Phase() != fallback.PhaseRunning {
+		t.Fatalf("fallbackScreen.Phase() after confirm = %v, want PhaseRunning", m.fallbackScreen.Phase())
+	}
+	if cmd == nil {
+		t.Fatalf("Update(fallback.ConfirmedMsg{}) returned a nil cmd, want startFallbackRunCmd")
+	}
+
+	msg := cmd()
+	result, ok := msg.(fallbackResultMsg)
+	if !ok {
+		t.Fatalf("cmd() = %T, want fallbackResultMsg", msg)
+	}
+	if result.err != nil || result.summary.Total != 1 {
+		t.Fatalf("fallbackResultMsg = %+v, want the fake fallback handle's result", result)
+	}
+	if runner.fallbackStartCount() != 1 {
+		t.Fatalf("runner.fallbackStartCount() = %d, want 1", runner.fallbackStartCount())
+	}
+	if got := runner.lastFallbackSelection(); len(got) != 1 || got[0] != "app1.tests" {
+		t.Fatalf("runner.lastFallbackSelection() = %v, want the original run's selection [app1.tests]", got)
+	}
+}
+
+// TestModel_FallbackDecline_ReturnsToRunScreen covers "decline -> stay on
+// the failed/incomplete summary": declining must not touch the run screen
+// and must return navigation to it.
+func TestModel_FallbackDecline_ReturnsToRunScreen(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	m = runToTerminalWithMixedResults(t, m)
+	rowsBefore := m.runScreen.Rows()
+
+	m = fallbackTriggeredModel(t, m, pyshim.FallbackReasonZeroEvents)
+
+	updated, cmd := m.Update(fallback.DeclinedMsg{})
+	m = updated.(Model)
+
+	if m.screen != ScreenRun {
+		t.Fatalf("screen after decline = %v, want ScreenRun", m.screen)
+	}
+	if m.fallbackScreen.Active() {
+		t.Fatalf("fallbackScreen still active after decline, want reset")
+	}
+	if len(m.runScreen.Rows()) != len(rowsBefore) {
+		t.Fatalf("runScreen.Rows() changed after decline = %+v, want unchanged %+v", m.runScreen.Rows(), rowsBefore)
+	}
+	if runner.fallbackStartCount() != 0 {
+		t.Fatalf("runner.fallbackStartCount() = %d, want 0 (decline must never start a fallback run)", runner.fallbackStartCount())
+	}
+	if cmd != nil {
+		t.Fatalf("Update(fallback.DeclinedMsg{}) returned a non-nil cmd, want nil")
+	}
+}
+
+// TestModel_FallbackResult_ShowsSummary_ThenBackReturnsToRunScreen covers
+// the terminal leg of the flow: once fallbackResultMsg lands, the fallback
+// screen shows PhaseSummary, and Esc (the Back key) is the escape hatch
+// back to the Run screen once (and only once) a summary is showing.
+func TestModel_FallbackResult_ShowsSummary_ThenBackReturnsToRunScreen(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	runner.setFallbackHandle(newFakeFallbackHandle(textparse.Summary{Total: 2, Passed: 1, Failed: 1}, nil))
+
+	m := runningModel(t, runner)
+	m = fallbackTriggeredModel(t, m, pyshim.FallbackReasonStartupTimeout)
+	updated, _ := m.Update(fallback.ConfirmedMsg{})
+	m = updated.(Model)
+
+	updated, _ = m.Update(fallbackResultMsg{gen: m.runGen, summary: textparse.Summary{Total: 2, Passed: 1, Failed: 1}})
+	m = updated.(Model)
+
+	if m.fallbackScreen.Phase() != fallback.PhaseSummary {
+		t.Fatalf("fallbackScreen.Phase() after result = %v, want PhaseSummary", m.fallbackScreen.Phase())
+	}
+	view := m.View()
+	if !strings.Contains(view, "total: 2") {
+		t.Fatalf("View() after fallback result = %q, want the parsed summary counts", view)
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.screen != ScreenRun {
+		t.Fatalf("screen after esc on a fallback summary = %v, want ScreenRun", m.screen)
+	}
+}
+
+// TestModel_FallbackResult_StaleGen_Ignored mirrors the runscreen Gen guard
+// for the fallback result path too.
+func TestModel_FallbackResult_StaleGen_Ignored(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	m = fallbackTriggeredModel(t, m, pyshim.FallbackReasonZeroEvents)
+	updated, _ := m.Update(fallback.ConfirmedMsg{})
+	m = updated.(Model)
+	staleGen := m.runGen - 1
+
+	updated, _ = m.Update(fallbackResultMsg{gen: staleGen, summary: textparse.Summary{Total: 99}})
+	m = updated.(Model)
+
+	if m.fallbackScreen.Phase() != fallback.PhaseRunning {
+		t.Fatalf("fallbackScreen.Phase() after a stale-gen result = %v, want still PhaseRunning (result dropped)", m.fallbackScreen.Phase())
+	}
 }

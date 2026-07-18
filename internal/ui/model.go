@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 	"github.com/gianluca-v/django-test-tui/internal/ui/tree"
 	"github.com/gianluca-v/django-test-tui/internal/ui/verbose"
@@ -28,6 +29,12 @@ const (
 	ScreenDiscovery Screen = iota
 	ScreenRun
 	ScreenVerbose
+	// ScreenFallback is reached only via a fallbackSignalMsg (one of the
+	// three fallback triggers firing, see internal/ui/fallback) -- it is
+	// deliberately NOT part of the tab-cycle order below or the tab bar,
+	// the same way a modal confirmation would not be a regular navigable
+	// screen.
+	ScreenFallback
 )
 
 // next cycles forward: discovery -> run -> verbose -> discovery.
@@ -62,6 +69,8 @@ func (s Screen) label() string {
 		return "Run"
 	case ScreenVerbose:
 		return "Verbose"
+	case ScreenFallback:
+		return "Fallback"
 	default:
 		return "?"
 	}
@@ -105,18 +114,28 @@ type Model struct {
 	// against stale events from a superseded/cancelled run reaching the
 	// current runScreen (see runscreen.EventBatchMsg.Gen). runNote surfaces
 	// a one-off status message on the run screen (currently only the
-	// rerun-failed "nothing to rerun" edge case).
-	runner      TestRunner
-	runHandle   RunHandle
-	runGen      int
-	runScreen   runscreen.Model
-	runStartErr error
-	runNote     string
+	// rerun-failed "nothing to rerun" edge case). runSelection is the
+	// selection the current run was started with -- captured so a
+	// confirmed fallback re-run (see fallbackScreen below) can re-issue the
+	// exact same selection through TestRunner.StartFallback.
+	runner       TestRunner
+	runHandle    RunHandle
+	runGen       int
+	runScreen    runscreen.Model
+	runStartErr  error
+	runNote      string
+	runSelection []string
 
 	// verboseScreen shows the currently-open test's full captured detail
 	// (see internal/ui/verbose); its zero value is the idle "no test
 	// selected" state.
 	verboseScreen verbose.Model
+
+	// fallbackScreen is the fallback confirmation prompt/running/summary
+	// sub-model (see internal/ui/fallback), activated by a fallbackSignalMsg
+	// once one of the three fallback triggers fires. Its zero value is
+	// inactive.
+	fallbackScreen fallback.Model
 
 	width, height int
 }
@@ -187,11 +206,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runStartErr = nil
 		m.runHandle = msg.handle
+		m.runSelection = msg.selection
 		m.runScreen = runscreen.New(msg.selection, msg.gen, msg.handle.Events())
 		m.screen = ScreenRun
 		return m, tea.Batch(
 			runscreen.WaitForEvents(msg.handle.Events(), msg.gen),
 			m.runScreen.SpinnerTick(),
+			waitForFallback(msg.handle, msg.gen),
 		)
 
 	// runscreen.EventBatchMsg and spinner.TickMsg are routed to the run
@@ -210,6 +231,51 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runScreen, cmd = m.runScreen.Update(msg)
 		return m, cmd
 
+	// fallbackSignalMsg, fallback.ConfirmedMsg/DeclinedMsg, and
+	// fallbackResultMsg drive the fallback confirmation flow (see
+	// internal/ui/fallback and design: "Fallback triggers"). Like
+	// runscreen.EventBatchMsg, the Gen-carrying messages guard against a
+	// superseded/cancelled run's signal or result reaching the current
+	// fallbackScreen.
+	case fallbackSignalMsg:
+		if msg.gen != m.runGen || m.fallbackScreen.Active() {
+			// Stale generation, or a fallback flow is already in progress
+			// for this run (a run can only fire one fallback signal ever,
+			// but guard defensively against a duplicate delivery anyway).
+			return m, nil
+		}
+		m.fallbackScreen = fallback.New(msg.signal)
+		m.screen = ScreenFallback
+		return m, nil
+
+	case fallback.ConfirmedMsg:
+		if !m.fallbackScreen.Active() || m.fallbackScreen.Phase() != fallback.PhasePrompt {
+			return m, nil
+		}
+		// Discard whatever the run screen was showing -- see design:
+		// "already-displayed live results are DISCARDED" (trigger (c));
+		// applied uniformly for (a)/(b) too, since there is nothing
+		// meaningful to preserve at that point either.
+		m.runScreen = runscreen.Model{}
+		m.runNote = ""
+		m.fallbackScreen = m.fallbackScreen.StartRunning()
+		return m, startFallbackRunCmd(m.runner, m.runSelection, m.runGen)
+
+	case fallback.DeclinedMsg:
+		if !m.fallbackScreen.Active() || m.fallbackScreen.Phase() != fallback.PhasePrompt {
+			return m, nil
+		}
+		m.fallbackScreen = fallback.Model{}
+		m.screen = ScreenRun
+		return m, nil
+
+	case fallbackResultMsg:
+		if msg.gen != m.runGen {
+			return m, nil
+		}
+		m.fallbackScreen = m.fallbackScreen.SetResult(msg.summary, msg.err)
+		return m, nil
+
 	case tea.KeyMsg:
 		switch {
 		case key.Matches(msg, m.keys.Quit):
@@ -217,10 +283,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Help):
 			m.help.ShowAll = !m.help.ShowAll
 			return m, nil
-		case key.Matches(msg, m.keys.NextScreen):
+		case m.screen != ScreenFallback && key.Matches(msg, m.keys.NextScreen):
 			m.screen = m.screen.next()
 			return m, nil
-		case key.Matches(msg, m.keys.PrevScreen):
+		case m.screen != ScreenFallback && key.Matches(msg, m.keys.PrevScreen):
 			m.screen = m.screen.prev()
 			return m, nil
 		case key.Matches(msg, m.keys.RunSelected):
@@ -232,6 +298,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.screen == ScreenRun && key.Matches(msg, m.keys.RerunFailed):
 			return m.rerunFailed()
 		case m.screen == ScreenVerbose && key.Matches(msg, m.keys.Back) && !m.verboseScreen.Searching():
+			m.screen = ScreenRun
+			return m, nil
+		// The fallback prompt/running phases are decided exclusively via
+		// fallback.Model's own Confirm/Decline keys (routed below); Back
+		// only becomes a valid escape hatch once PhaseSummary is showing
+		// (nothing left to confirm/decline by then).
+		case m.screen == ScreenFallback && m.fallbackScreen.Phase() == fallback.PhaseSummary && key.Matches(msg, m.keys.Back):
 			m.screen = ScreenRun
 			return m, nil
 		}
@@ -250,6 +323,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case ScreenVerbose:
 			var cmd tea.Cmd
 			m.verboseScreen, cmd = m.verboseScreen.Update(msg)
+			return m, cmd
+		case ScreenFallback:
+			var cmd tea.Cmd
+			m.fallbackScreen, cmd = m.fallbackScreen.Update(msg)
 			return m, cmd
 		}
 		return m, nil
@@ -394,6 +471,8 @@ func (m Model) screenBody() string {
 		return m.runView()
 	case ScreenVerbose:
 		return m.verboseScreen.View()
+	case ScreenFallback:
+		return m.fallbackScreen.View()
 	default:
 		return ""
 	}

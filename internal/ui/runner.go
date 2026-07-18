@@ -4,28 +4,51 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
 )
 
 // RunHandle is the live handle to one spawned test run: a stream of
 // decoded NDJSON events, a done-signal closed once the run's reader
-// goroutines have exited, and cancellation. internal/runner.Run satisfies
-// this interface structurally -- internal/ui never imports internal/runner
-// directly (design: package layout, "UI depends on interfaces, not
-// concretes"); cmd/runner adapts the real spawn pipeline into this
-// interface.
+// goroutines have exited, cancellation, and a Fallback() channel that
+// delivers at most one pyshim.FallbackSignal if one of the three fallback
+// triggers fires (see design: "Fallback triggers"). internal/runner.Run
+// satisfies this interface structurally -- internal/ui never imports
+// internal/runner directly (design: package layout, "UI depends on
+// interfaces, not concretes"); cmd/runner adapts the real spawn pipeline
+// into this interface.
 type RunHandle interface {
 	Events() <-chan pyshim.Event
 	Done() <-chan struct{}
 	Cancel() error
+	Fallback() <-chan pyshim.FallbackSignal
+}
+
+// FallbackHandle is the live handle to one spawned degraded (fallback)
+// re-run: unlike RunHandle, it never streams live events -- Done() closes
+// once the process has exited and its output has been parsed, and Result()
+// then returns the parsed textparse.Summary (or the error that prevented
+// parsing it). internal/runner.FallbackRun satisfies this interface
+// structurally, the same way *runner.Run satisfies RunHandle.
+//
+// textparse.Summary is a self-contained, OS-call-free data DTO (no
+// behavior to fake), the same category of leaf value type as pyshim.Event
+// -- internal/ui depending on it directly does not pull in
+// internal/runner's concrete spawn implementation.
+type FallbackHandle interface {
+	Done() <-chan struct{}
+	Result() (textparse.Summary, error)
 }
 
 // TestRunner starts a new test run for the given dotted-path selection (an
 // empty selection means "run everything", matching
-// internal/runner.Config.Selection's own contract). internal/ui depends
-// only on this interface; cmd/runner wires the real discovery + spawn
-// pipeline into it, tests use a fake.
+// internal/runner.Config.Selection's own contract), and separately starts a
+// degraded fallback re-run once the user has confirmed one (see
+// internal/ui/fallback). internal/ui depends only on this interface;
+// cmd/runner wires the real discovery + spawn pipeline into it, tests use a
+// fake.
 type TestRunner interface {
 	Start(selection []string) (RunHandle, error)
+	StartFallback(selection []string) (FallbackHandle, error)
 }
 
 // runStartedMsg is the terminal message produced by startRunCmd: either a
@@ -58,5 +81,66 @@ func cancelRunCmd(handle RunHandle) tea.Cmd {
 	return func() tea.Msg {
 		_ = handle.Cancel()
 		return nil
+	}
+}
+
+// fallbackSignalMsg is produced by waitForFallback when one of the three
+// fallback triggers fires for the run identified by gen (see design:
+// "Fallback triggers").
+type fallbackSignalMsg struct {
+	gen    int
+	signal pyshim.FallbackSignal
+}
+
+// waitForFallback blocks (in its own tea.Cmd goroutine) until handle
+// either delivers a fallback signal or reaches Done() without ever
+// triggering one. It is a one-shot wait, not a self-reissuing streaming
+// Cmd like WaitForEvents -- a run fires at most one fallback signal ever.
+//
+// The nested select after <-h.Done() exists because a trigger's send onto
+// Fallback() always happens-before Done() closes (both fallback-triggering
+// reader goroutines call triggerFallback before their own wg.Done()), so if
+// Done() "wins" the outer select's race against an already-buffered
+// fallback value, this non-blocking follow-up check still finds it instead
+// of silently dropping it.
+func waitForFallback(handle RunHandle, gen int) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case sig := <-handle.Fallback():
+			return fallbackSignalMsg{gen: gen, signal: sig}
+		case <-handle.Done():
+			select {
+			case sig := <-handle.Fallback():
+				return fallbackSignalMsg{gen: gen, signal: sig}
+			default:
+				return nil
+			}
+		}
+	}
+}
+
+// fallbackResultMsg is produced by startFallbackRunCmd once the degraded
+// re-run (identified by gen) has finished and its output has been parsed
+// (or failed to parse).
+type fallbackResultMsg struct {
+	gen     int
+	summary textparse.Summary
+	err     error
+}
+
+// startFallbackRunCmd issues the degraded fallback re-run through the
+// injected TestRunner and blocks (inside its own tea.Cmd goroutine) until
+// it finishes -- unlike startRunCmd, which returns as soon as the live run
+// starts, the fallback path has no live progress to stream, so there is
+// nothing useful to report before the single terminal result.
+func startFallbackRunCmd(r TestRunner, selection []string, gen int) tea.Cmd {
+	return func() tea.Msg {
+		handle, err := r.StartFallback(selection)
+		if err != nil {
+			return fallbackResultMsg{gen: gen, err: err}
+		}
+		<-handle.Done()
+		summary, err := handle.Result()
+		return fallbackResultMsg{gen: gen, summary: summary, err: err}
 	}
 }

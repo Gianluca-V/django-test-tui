@@ -48,6 +48,11 @@ type realProjectRunner struct {
 	dir       string
 }
 
+func (r realProjectRunner) StartFallback(selection []string) (FallbackHandle, error) {
+	cfg := runner.Config{Selection: selection, BaseEnv: os.Environ()}
+	return runner.SpawnFallback(context.Background(), r.pythonExe, r.dir, cfg), nil
+}
+
 func (r realProjectRunner) Start(selection []string) (RunHandle, error) {
 	extracted, err := pyshim.Extract()
 	if err != nil {

@@ -51,6 +51,31 @@ type projectRunner struct {
 	dir string
 }
 
+// StartFallback starts a degraded (no live progress) fallback re-run for
+// selection -- see design: "Fallback triggers". Unlike Start, it never
+// injects the NDJSON shim (runner.Config.Extracted stays nil, see
+// runner.Config.Env's nil-Extracted guard): the fallback path deliberately
+// runs Django's default TextTestRunner and parses its plain text report
+// post-hoc via internal/runner/textparse.
+func (p projectRunner) StartFallback(selection []string) (ui.FallbackHandle, error) {
+	root, err := discovery.FindProjectRoot(p.dir)
+	if err != nil {
+		return nil, err
+	}
+
+	interp, err := newInterpreterResolver().Resolve(root)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := runner.Config{
+		Selection:       selection,
+		InterpreterArgs: interp.Args,
+		BaseEnv:         os.Environ(),
+	}
+	return runner.SpawnFallback(context.Background(), interp.Path, root, cfg), nil
+}
+
 func (p projectRunner) Start(selection []string) (ui.RunHandle, error) {
 	root, err := discovery.FindProjectRoot(p.dir)
 	if err != nil {
