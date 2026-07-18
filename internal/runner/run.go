@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 )
@@ -29,6 +30,19 @@ type Run struct {
 	cancelFn   func() error
 
 	ph processHandle
+
+	// fallback delivers at most one FallbackSignal for this run's entire
+	// lifetime (see design: "Fallback triggers"). Buffered (capacity 1) and
+	// guarded by fallbackOnce so any of the three trigger sites can call
+	// triggerFallback unconditionally without coordinating with each other.
+	fallback     chan pyshim.FallbackSignal
+	fallbackOnce sync.Once
+
+	// runStarted closes exactly once a run_start event is decoded --
+	// trigger (b)'s startup-timeout watchdog waits on it to know it no
+	// longer needs to fire.
+	runStarted     chan struct{}
+	runStartedOnce sync.Once
 }
 
 // newRun starts the reader goroutines bridging stdout (NDJSON, via
@@ -40,11 +54,13 @@ type Run struct {
 // real OS calls.
 func newRun(stdout, stderr io.ReadCloser, cancelFn func() error, ph processHandle) *Run {
 	r := &Run{
-		events:    make(chan pyshim.Event, 256),
-		done:      make(chan struct{}),
-		stderrBuf: newRingBuffer(stderrRingCapacity),
-		cancelFn:  cancelFn,
-		ph:        ph,
+		events:     make(chan pyshim.Event, 256),
+		done:       make(chan struct{}),
+		stderrBuf:  newRingBuffer(stderrRingCapacity),
+		cancelFn:   cancelFn,
+		ph:         ph,
+		fallback:   make(chan pyshim.FallbackSignal, 1),
+		runStarted: make(chan struct{}),
 	}
 
 	var wg sync.WaitGroup
@@ -54,12 +70,35 @@ func newRun(stdout, stderr io.ReadCloser, cancelFn func() error, ph processHandl
 		defer wg.Done()
 		defer stdout.Close()
 		dec := pyshim.NewDecoder(stdout)
+		sawEvent := false
 		for {
 			ev, err := dec.Next()
+			if err == nil {
+				sawEvent = true
+				if ev.Event == pyshim.EventRunStart {
+					r.runStartedOnce.Do(func() { close(r.runStarted) })
+				}
+			}
+			// Checked after every Next() call (whether it returned an
+			// event or an error) -- see design: "Stream-corruption
+			// threshold mid-run" (fallback trigger (c)). The decoder's own
+			// internal skip loop only yields back to this goroutine once
+			// it finds a valid line or the reader is exhausted, so this is
+			// the earliest point this goroutine can observe the crossing.
+			if dec.MalformedThresholdCrossed() {
+				r.triggerFallback(pyshim.FallbackReasonMalformedThreshold)
+			}
 			if err != nil {
-				return
+				break
 			}
 			r.events <- ev
+		}
+		if !sawEvent {
+			// Fallback trigger (a): immediate / catch-all -- the child
+			// process exited with zero parseable NDJSON events observed,
+			// no signature match required (see design: "Fallback
+			// triggers").
+			r.triggerFallback(pyshim.FallbackReasonZeroEvents)
 		}
 	}()
 
@@ -77,6 +116,8 @@ func newRun(stdout, stderr io.ReadCloser, cancelFn func() error, ph processHandl
 			}
 		}
 	}()
+
+	go r.watchStartupTimeout()
 
 	go func() {
 		// Confirmed done-signal: only once BOTH readers have actually
@@ -96,6 +137,45 @@ func newRun(stdout, stderr io.ReadCloser, cancelFn func() error, ph processHandl
 
 	return r
 }
+
+// watchStartupTimeout implements fallback trigger (b): the process is still
+// running but no run_start has arrived within fallbackStartupTimeout (see
+// design: "Fallback triggers" -> "Startup timeout"). It self-cancels via
+// r.done so it never fires after the run has already reached a terminal
+// state.
+func (r *Run) watchStartupTimeout() {
+	select {
+	case <-r.runStarted:
+		return
+	case <-r.done:
+		return
+	case <-time.After(currentFallbackStartupTimeout()):
+		r.triggerFallback(pyshim.FallbackReasonStartupTimeout)
+	}
+}
+
+// triggerFallback fires the fallback signal for reason exactly once for
+// this run's lifetime (fallbackOnce), snapshotting the raw-stderr ring
+// buffer and matching it against the known failure signatures for the
+// confirmation prompt's label (see design: "Signature-heuristic data
+// source" -- used only for labeling, never as a trigger condition itself).
+func (r *Run) triggerFallback(reason pyshim.FallbackReason) {
+	r.fallbackOnce.Do(func() {
+		snap := r.StderrSnapshot()
+		r.fallback <- pyshim.FallbackSignal{
+			Reason:    reason,
+			Signature: MatchSignature(snap),
+			Stderr:    snap,
+		}
+	})
+}
+
+// Fallback returns the channel that delivers at most one FallbackSignal for
+// this run, once (if ever) one of the three fallback triggers fires. It is
+// never closed -- a run that never triggers fallback simply never sends on
+// it; callers select on this alongside Done() (see design: "Fallback
+// triggers").
+func (r *Run) Fallback() <-chan pyshim.FallbackSignal { return r.fallback }
 
 // Events returns the channel of decoded NDJSON events, delivered in stream
 // order. It is safe to range over; it closes once the stdout reader
