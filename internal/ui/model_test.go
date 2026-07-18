@@ -319,8 +319,9 @@ func TestModel_Update_DiscoveryError_ShowsActionableMessage(t *testing.T) {
 }
 
 // TestModel_ScreenCycling_NextAndPrev covers the "tui-shell" screen
-// routing requirement: tab/shift+tab cycle discovery -> run -> verbose and
-// back.
+// routing requirement: tab/shift+tab cycle discovery -> run -> verbose ->
+// history and back. History was added to the cycle in PR2 (run-history);
+// this test was updated accordingly -- see design: "Screen/navigation".
 func TestModel_ScreenCycling_NextAndPrev(t *testing.T) {
 	m := NewModel(fakeDiscoverer{}, &fakeTestRunner{})
 	if m.screen != ScreenDiscovery {
@@ -345,13 +346,17 @@ func TestModel_ScreenCycling_NextAndPrev(t *testing.T) {
 		t.Fatalf("after 2 tabs, screen = %v, want ScreenVerbose", m.screen)
 	}
 	m = next(m)
+	if m.screen != ScreenHistory {
+		t.Fatalf("after 3 tabs, screen = %v, want ScreenHistory", m.screen)
+	}
+	m = next(m)
 	if m.screen != ScreenDiscovery {
-		t.Fatalf("after 3 tabs, screen = %v, want wraparound to ScreenDiscovery", m.screen)
+		t.Fatalf("after 4 tabs, screen = %v, want wraparound to ScreenDiscovery", m.screen)
 	}
 
 	m = prev(m)
-	if m.screen != ScreenVerbose {
-		t.Fatalf("after 1 shift+tab from Discovery, screen = %v, want wraparound to ScreenVerbose", m.screen)
+	if m.screen != ScreenHistory {
+		t.Fatalf("after 1 shift+tab from Discovery, screen = %v, want wraparound to ScreenHistory", m.screen)
 	}
 }
 
@@ -402,8 +407,11 @@ func TestModel_KeyRouting_OnlyReachesTreeOnDiscoveryScreen(t *testing.T) {
 }
 
 // TestModel_Navigation_StateRetainedAcrossScreenSwitches is the teatest
-// navigation flow required by task 1d.2: switching discovery/run/verbose
-// screens must not lose the discovery screen's tree cursor state.
+// navigation flow required by task 1d.2: switching discovery/run/verbose/
+// history screens must not lose the discovery screen's tree cursor state.
+// History was added to the tab cycle in PR2 (run-history) -- this test was
+// extended accordingly, one more tab stop before wrapping back to
+// Discovery.
 func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	tm := teatest.NewTestModel(
 		t,
@@ -434,6 +442,14 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	// selected yet) is what actually appears here.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("no test selected"))
+	}, teatest.WithDuration(2*time.Second))
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
+	// No store is wired in this test (navigation only) -- the history
+	// screen's seeded "loaded, empty" default (see NewModel) renders its
+	// empty-history state.
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("no runs yet"))
 	}, teatest.WithDuration(2*time.Second))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})

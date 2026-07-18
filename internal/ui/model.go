@@ -6,6 +6,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
@@ -13,7 +14,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
+	"github.com/gianluca-v/django-test-tui/internal/ui/history"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 	"github.com/gianluca-v/django-test-tui/internal/ui/tree"
 	"github.com/gianluca-v/django-test-tui/internal/ui/verbose"
@@ -29,6 +32,12 @@ const (
 	ScreenDiscovery Screen = iota
 	ScreenRun
 	ScreenVerbose
+	// ScreenHistory lists persisted past runs (see internal/persistence
+	// and internal/ui/history) -- it IS part of the regular tab cycle,
+	// the same way ScreenVerbose is, since it is a browsable screen the
+	// user navigates to directly rather than a modal opened from another
+	// screen.
+	ScreenHistory
 	// ScreenFallback is reached only via a fallbackSignalMsg (one of the
 	// three fallback triggers firing, see internal/ui/fallback) -- it is
 	// deliberately NOT part of the tab-cycle order below or the tab bar,
@@ -37,22 +46,26 @@ const (
 	ScreenFallback
 )
 
-// next cycles forward: discovery -> run -> verbose -> discovery.
+// next cycles forward: discovery -> run -> verbose -> history -> discovery.
 func (s Screen) next() Screen {
 	switch s {
 	case ScreenDiscovery:
 		return ScreenRun
 	case ScreenRun:
 		return ScreenVerbose
+	case ScreenVerbose:
+		return ScreenHistory
 	default:
 		return ScreenDiscovery
 	}
 }
 
-// prev cycles backward: discovery -> verbose -> run -> discovery.
+// prev cycles backward: discovery -> history -> verbose -> run -> discovery.
 func (s Screen) prev() Screen {
 	switch s {
 	case ScreenDiscovery:
+		return ScreenHistory
+	case ScreenHistory:
 		return ScreenVerbose
 	case ScreenVerbose:
 		return ScreenRun
@@ -69,6 +82,8 @@ func (s Screen) label() string {
 		return "Run"
 	case ScreenVerbose:
 		return "Verbose"
+	case ScreenHistory:
+		return "History"
 	case ScreenFallback:
 		return "Fallback"
 	default:
@@ -113,11 +128,15 @@ type Model struct {
 	// track the currently (or most recently) active run. runGen guards
 	// against stale events from a superseded/cancelled run reaching the
 	// current runScreen (see runscreen.EventBatchMsg.Gen). runNote surfaces
-	// a one-off status message on the run screen (currently only the
-	// rerun-failed "nothing to rerun" edge case). runSelection is the
-	// selection the current run was started with -- captured so a
-	// confirmed fallback re-run (see fallbackScreen below) can re-issue the
-	// exact same selection through TestRunner.StartFallback.
+	// a one-off status message on the run screen (the rerun-failed
+	// "nothing to rerun" edge case, and a run-history save failure).
+	// runSelection is the selection the current run was started with --
+	// captured so a confirmed fallback re-run (see fallbackScreen below)
+	// can re-issue the exact same selection through
+	// TestRunner.StartFallback, and so a completed run can be persisted
+	// with the selection it ran (see buildRunRecord). runStartedAt is
+	// stamped from clock() when the run starts, used to compute the
+	// persisted run's duration_ms once it completes.
 	runner       TestRunner
 	runHandle    RunHandle
 	runGen       int
@@ -125,6 +144,22 @@ type Model struct {
 	runStartErr  error
 	runNote      string
 	runSelection []string
+	runStartedAt time.Time
+
+	// store persists completed primary runs and is the history screen's
+	// data source (see internal/persistence and internal/ui/history). A
+	// nil store (the default, until WithStore is called) makes history
+	// loading/saving a no-op -- internal/ui depends only on the
+	// persistence.Store interface, never a concrete implementation (design:
+	// "UI depends on interfaces, not concretes"). historyScreen renders
+	// whatever has been loaded into it.
+	store         persistence.Store
+	historyScreen history.Model
+
+	// clock returns the current time -- used only to stamp a persisted
+	// run's started_at/duration. Defaults to time.Now in NewModel;
+	// deterministic tests override it via the unexported withClock.
+	clock func() time.Time
 
 	// verboseScreen shows the currently-open test's full captured detail
 	// (see internal/ui/verbose); its zero value is the idle "no test
@@ -163,19 +198,64 @@ func NewModel(d Discoverer, r TestRunner) Model {
 		// tree.Model before the first discoverCmd result arrives.
 		tree:   tree.New(discovery.Tree{}, defaultTreeHeight),
 		runner: r,
+		// Seeded as "loaded, empty" rather than history.New()'s own
+		// perpetual "loading..." default: until WithStore is called (or
+		// while Init()'s loadHistoryCmd is still in flight), there is
+		// nothing to load, so the empty-history state is the accurate
+		// one to show -- matches the tree's own "valid empty state before
+		// the first real data arrives" convention above. Once a store is
+		// wired and Init() resolves, historyLoadedMsg overwrites this
+		// with the real list (or a real load error).
+		historyScreen: history.New().SetRuns(nil, nil),
+		clock:         time.Now,
 	}
 }
 
 const defaultTreeHeight = 20
 
-// Init satisfies tea.Model: it kicks off the initial discovery run as a
-// tea.Cmd (never inline -- discovery does real filesystem/subprocess
-// work).
-func (m Model) Init() tea.Cmd {
-	if m.discoverer == nil {
-		return nil
+// WithStore returns m with store wired in as the run-history persistence
+// backend: completed primary runs are saved through it, and the history
+// screen loads its data from it. A nil store (the default) makes both a
+// no-op -- e.g. cmd/runner degrading gracefully when the SQLite file
+// could not be opened, or a test that doesn't exercise run-history at
+// all. cmd/runner wires the real *persistence.SQLiteStore; tests use a
+// fake persistence.Store.
+func (m Model) WithStore(store persistence.Store) Model {
+	m.store = store
+	return m
+}
+
+// withClock is test-only (unexported): overrides the wall clock used to
+// stamp a persisted run's started_at/duration, so tests can inject a
+// fixed/stepped fake instead of depending on real time.Now.
+func (m Model) withClock(c func() time.Time) Model {
+	m.clock = c
+	return m
+}
+
+// now returns the current time via clock, defaulting to time.Now if clock
+// was never set (defensive -- NewModel always sets it, but this guards
+// against a bare Model{} constructed outside NewModel).
+func (m Model) now() time.Time {
+	if m.clock != nil {
+		return m.clock()
 	}
-	return discoverCmd(m.discoverer)
+	return time.Now()
+}
+
+// Init satisfies tea.Model: it kicks off the initial discovery run and
+// (if a store is wired) the initial history load, both as tea.Cmds --
+// never inline, since discovery does real filesystem/subprocess work and
+// history loading does real SQLite I/O.
+func (m Model) Init() tea.Cmd {
+	var cmds []tea.Cmd
+	if m.discoverer != nil {
+		cmds = append(cmds, discoverCmd(m.discoverer))
+	}
+	if m.store != nil {
+		cmds = append(cmds, loadHistoryCmd(m.store))
+	}
+	return tea.Batch(cmds...)
 }
 
 // Update satisfies tea.Model. Global quit/help/screen-cycling keys are
@@ -188,6 +268,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.help.Width = msg.Width
 		m.tree = m.tree.SetHeight(treeViewHeight(msg.Height))
 		m.verboseScreen = m.verboseScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
+		m.historyScreen = m.historyScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		return m, nil
 
 	case treeDiscoveredMsg:
@@ -214,6 +295,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runStartErr = nil
 		m.runHandle = msg.handle
 		m.runSelection = msg.selection
+		m.runStartedAt = m.now()
 		m.runScreen = runscreen.New(msg.selection, msg.gen, msg.handle.Events())
 		m.screen = ScreenRun
 		return m, tea.Batch(
@@ -229,9 +311,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// "Run-event routing when the Run screen is NOT active"), so the user
 	// can switch away and back without losing progress.
 	case runscreen.EventBatchMsg:
+		wasRunning := m.runScreen.State() == runscreen.StateRunning
 		var cmd tea.Cmd
 		m.runScreen, cmd = m.runScreen.Update(msg)
+
+		// Persist exactly once, on the Running -> Completed transition
+		// (run_end arrived) -- a cancelled or incomplete run is
+		// deliberately NOT persisted (spec: run-history only covers
+		// completed runs; see design's terminal-state distinctions).
+		if wasRunning && m.runScreen.State() == runscreen.StateCompleted && m.store != nil {
+			rec := buildRunRecord(m.runSelection, m.runStartedAt, m.now().Sub(m.runStartedAt).Milliseconds(), m.runScreen)
+			cmd = tea.Batch(cmd, saveRunCmd(m.store, rec))
+		}
 		return m, cmd
+
+	// runSavedMsg reports whether the just-completed run was persisted.
+	// A failure is surfaced as a run-screen note (never a crash --
+	// history is additive to the live result the user already saw); a
+	// success refreshes the history list so a freshly completed run
+	// appears there without requiring a restart.
+	case runSavedMsg:
+		if msg.err != nil {
+			m.runNote = fmt.Sprintf("could not save run history: %v", msg.err)
+			return m, nil
+		}
+		if m.store != nil {
+			return m, loadHistoryCmd(m.store)
+		}
+		return m, nil
+
+	case historyLoadedMsg:
+		m.historyScreen = m.historyScreen.SetRuns(msg.runs, msg.err)
+		return m, nil
+
+	case historyDetailLoadedMsg:
+		m.historyScreen = m.historyScreen.SetDetail(msg.detail, msg.ok, msg.err)
+		return m, nil
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -352,6 +467,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.screen == ScreenFallback && m.fallbackScreen.Phase() == fallback.PhaseSummary && key.Matches(msg, m.keys.Back):
 			m.screen = ScreenRun
 			return m, nil
+		// OpenDetail/Back are reused for the history screen's own
+		// list<->detail navigation (see internal/ui/history) -- opening a
+		// past run's detail requires dispatching a tea.Cmd against the
+		// injected persistence.Store, which the history sub-model has no
+		// reference to, so this is root-level orchestration the same way
+		// openDetailFromRunScreen is.
+		case m.screen == ScreenHistory && key.Matches(msg, m.keys.OpenDetail):
+			return m.openHistoryDetail()
+		case m.screen == ScreenHistory && m.historyScreen.ShowingDetail() && key.Matches(msg, m.keys.Back):
+			return m.closeHistoryDetail()
 		}
 
 		switch m.screen {
@@ -368,6 +493,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case ScreenVerbose:
 			var cmd tea.Cmd
 			m.verboseScreen, cmd = m.verboseScreen.Update(msg)
+			return m, cmd
+		case ScreenHistory:
+			var cmd tea.Cmd
+			m.historyScreen, cmd = m.historyScreen.Update(msg)
 			return m, cmd
 		case ScreenFallback:
 			var cmd tea.Cmd
@@ -471,6 +600,27 @@ func (m Model) cancelActiveRun() (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmd, cancelRunCmd(m.runHandle))
 }
 
+// openHistoryDetail loads the currently-highlighted run's detail from the
+// injected persistence.Store. A no-op when no store is wired, or when the
+// history screen has nothing selected (empty history, or a detail is
+// already open -- see history.Model.SelectedRunID's phase guard).
+func (m Model) openHistoryDetail() (tea.Model, tea.Cmd) {
+	if m.store == nil {
+		return m, nil
+	}
+	id, ok := m.historyScreen.SelectedRunID()
+	if !ok {
+		return m, nil
+	}
+	return m, loadHistoryDetailCmd(m.store, id)
+}
+
+// closeHistoryDetail returns the history screen to its run list.
+func (m Model) closeHistoryDetail() (tea.Model, tea.Cmd) {
+	m.historyScreen = m.historyScreen.CloseDetail()
+	return m, nil
+}
+
 // treeViewHeight derives the tree component's visible window height from
 // the terminal height, reserving chromeLines for the tab bar/help footer.
 // It never returns less than 1.
@@ -496,7 +646,7 @@ func (m Model) View() string {
 }
 
 func (m Model) tabBar() string {
-	screens := []Screen{ScreenDiscovery, ScreenRun, ScreenVerbose}
+	screens := []Screen{ScreenDiscovery, ScreenRun, ScreenVerbose, ScreenHistory}
 	labels := make([]string, 0, len(screens))
 	for _, s := range screens {
 		if s == m.screen {
@@ -516,6 +666,8 @@ func (m Model) screenBody() string {
 		return m.runView()
 	case ScreenVerbose:
 		return m.verboseScreen.View()
+	case ScreenHistory:
+		return m.historyScreen.View()
 	case ScreenFallback:
 		return m.fallbackScreen.View()
 	default:
