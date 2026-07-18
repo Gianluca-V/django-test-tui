@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
@@ -30,12 +31,17 @@ func (p projectDiscoverer) Discover() (discovery.Tree, error) {
 		return discovery.Tree{}, err
 	}
 
-	interp, err := newInterpreterResolver().Resolve(root)
+	// Discovery runs once at startup, before the user has had any chance
+	// to make an explicit environment-picker selection -- it always uses
+	// the auto-detected default (Detect()'s first, highest-priority
+	// entry), the same interpreter the retired discovery.InterpreterResolver.
+	// Resolve would have returned.
+	interp, err := resolveRunInterpreter(newEnvironmentResolver(root), environment.Profile{})
 	if err != nil {
 		return discovery.Tree{}, err
 	}
 
-	return discovery.Scan(interp, root)
+	return discovery.Scan(discovery.Interpreter{Path: interp.Path, Args: interp.Args}, root)
 }
 
 // projectRunner implements ui.TestRunner against the real spawn pipeline
@@ -58,13 +64,13 @@ type projectRunner struct {
 // runner.Config.Env's nil-Extracted guard): the fallback path deliberately
 // runs Django's default TextTestRunner and parses its plain text report
 // post-hoc via internal/runner/textparse.
-func (p projectRunner) StartFallback(selection []string) (ui.FallbackHandle, error) {
+func (p projectRunner) StartFallback(selection []string, profile environment.Profile) (ui.FallbackHandle, error) {
 	root, err := discovery.FindProjectRoot(p.dir)
 	if err != nil {
 		return nil, err
 	}
 
-	interp, err := newInterpreterResolver().Resolve(root)
+	interp, err := resolveRunInterpreter(newEnvironmentResolver(root), profile)
 	if err != nil {
 		return nil, err
 	}
@@ -72,18 +78,18 @@ func (p projectRunner) StartFallback(selection []string) (ui.FallbackHandle, err
 	cfg := runner.Config{
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
-		BaseEnv:         os.Environ(),
+		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
 	}
 	return runner.SpawnFallback(context.Background(), interp.Path, root, cfg), nil
 }
 
-func (p projectRunner) Start(selection []string) (ui.RunHandle, error) {
+func (p projectRunner) Start(selection []string, profile environment.Profile) (ui.RunHandle, error) {
 	root, err := discovery.FindProjectRoot(p.dir)
 	if err != nil {
 		return nil, err
 	}
 
-	interp, err := newInterpreterResolver().Resolve(root)
+	interp, err := resolveRunInterpreter(newEnvironmentResolver(root), profile)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +103,7 @@ func (p projectRunner) Start(selection []string) (ui.RunHandle, error) {
 		Extracted:       extracted,
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
-		BaseEnv:         os.Environ(),
+		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
 	}
 	r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
 	if err != nil {
@@ -141,7 +147,9 @@ func main() {
 		defer s.Close()
 	}
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd}, projectRunner{dir: cwd}).WithStore(store)
+	model := ui.NewModel(projectDiscoverer{dir: cwd}, projectRunner{dir: cwd}).
+		WithStore(store).
+		WithEnvironment(projectEnvironmentResolver{dir: cwd})
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)

@@ -5,7 +5,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 )
 
 // commandRunner runs an external command in dir with args, returning its
@@ -22,11 +22,11 @@ func runCommand(name, dir string, args ...string) ([]byte, error) {
 	return cmd.Output()
 }
 
-// poetryEnvPath returns a discovery.InterpreterResolver.ResolvePoetryEnv
+// poetryEnvPath returns an environment.DefaultResolver.ResolvePoetryEnv
 // implementation that runs `poetry env info --path` in projectDir via run
-// -- the real command discovery.InterpreterResolver's doc comment
-// documents as the Poetry resolution mechanism (see design: "Interpreter &
-// settings resolution").
+// -- the real command environment.DefaultResolver's doc comment documents
+// as the Poetry resolution mechanism (see design: "Interpreter & settings
+// resolution").
 func poetryEnvPath(run commandRunner) func(projectDir string) (string, error) {
 	return func(projectDir string) (string, error) {
 		out, err := run("poetry", projectDir, "env", "info", "--path")
@@ -37,7 +37,7 @@ func poetryEnvPath(run commandRunner) func(projectDir string) (string, error) {
 	}
 }
 
-// pipenvEnvPath returns a discovery.InterpreterResolver.ResolvePipenvEnv
+// pipenvEnvPath returns an environment.DefaultResolver.ResolvePipenvEnv
 // implementation that runs `pipenv --venv` in projectDir via run.
 func pipenvEnvPath(run commandRunner) func(projectDir string) (string, error) {
 	return func(projectDir string) (string, error) {
@@ -49,14 +49,17 @@ func pipenvEnvPath(run commandRunner) func(projectDir string) (string, error) {
 	}
 }
 
-// newInterpreterResolver builds the real discovery.InterpreterResolver used
-// by projectDiscoverer/projectRunner, wiring in real Poetry/Pipenv
-// resolution instead of the zero-value discovery.InterpreterResolver{}
-// (carried-forward gap from PR1d/1e: a real Poetry- or Pipenv-managed
-// project without a plain .venv would silently fall through to system
-// python).
-func newInterpreterResolver() discovery.InterpreterResolver {
-	return discovery.InterpreterResolver{
+// newEnvironmentResolver builds the real environment.DefaultResolver used
+// by projectDiscoverer/projectRunner/projectEnvironmentResolver, wiring in
+// real Poetry/Pipenv resolution instead of the zero-value
+// environment.DefaultResolver{} (carried-forward gap from PR1d/1e: a real
+// Poetry- or Pipenv-managed project without a plain .venv would silently
+// fall through to system python). Renamed and relocated from the retired
+// discovery-backed newInterpreterResolver as part of the Phase-3
+// interpreter-resolution move (see internal/environment's package doc).
+func newEnvironmentResolver(projectDir string) environment.DefaultResolver {
+	return environment.DefaultResolver{
+		ProjectDir:       projectDir,
 		ResolvePoetryEnv: poetryEnvPath(runCommand),
 		ResolvePipenvEnv: pipenvEnvPath(runCommand),
 	}

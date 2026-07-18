@@ -82,17 +82,21 @@ func TestPipenvEnvPath_PropagatesCommandError(t *testing.T) {
 	}
 }
 
-// TestNewInterpreterResolver_WiresRealResolveFuncs proves the zero-value
-// discovery.InterpreterResolver{} gap (carried forward from PR1d/1e) is
-// actually closed: the resolver constructed by cmd/runner must have
-// non-nil ResolvePoetryEnv/ResolvePipenvEnv funcs, not the zero-value
-// defaults that silently skip Poetry/Pipenv projects.
-func TestNewInterpreterResolver_WiresRealResolveFuncs(t *testing.T) {
-	r := newInterpreterResolver()
+// TestNewEnvironmentResolver_WiresRealResolveFuncs proves the zero-value
+// environment.DefaultResolver{} gap (carried forward from PR1d/1e, then
+// through the Phase-3 relocation) is actually closed: the resolver
+// constructed by cmd/runner must have non-nil ResolvePoetryEnv/
+// ResolvePipenvEnv funcs, not the zero-value defaults that silently skip
+// Poetry/Pipenv projects.
+func TestNewEnvironmentResolver_WiresRealResolveFuncs(t *testing.T) {
+	r := newEnvironmentResolver("/some/project")
+	if r.ProjectDir != "/some/project" {
+		t.Fatalf("newEnvironmentResolver().ProjectDir = %q, want %q", r.ProjectDir, "/some/project")
+	}
 	if r.ResolvePoetryEnv == nil {
-		t.Fatalf("newInterpreterResolver().ResolvePoetryEnv = nil, want a real resolver func")
+		t.Fatalf("newEnvironmentResolver().ResolvePoetryEnv = nil, want a real resolver func")
 	}
 	if r.ResolvePipenvEnv == nil {
-		t.Fatalf("newInterpreterResolver().ResolvePipenvEnv = nil, want a real resolver func")
+		t.Fatalf("newEnvironmentResolver().ResolvePipenvEnv = nil, want a real resolver func")
 	}
 }
