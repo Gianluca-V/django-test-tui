@@ -28,7 +28,7 @@ type ProjectConfig struct {
 
 	Interpreter struct {
 		// Path overrides the interpreter that would otherwise be
-		// auto-resolved (discovery.InterpreterResolver).
+		// auto-resolved (environment.DefaultResolver).
 		Path string `yaml:"path,omitempty"`
 	} `yaml:"interpreter,omitempty"`
 }

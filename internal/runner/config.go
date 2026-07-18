@@ -23,7 +23,7 @@ type Config struct {
 	// InterpreterArgs are prefix args the resolved interpreter needs
 	// before the script/module path -- e.g. ["-3"] for the Windows-only
 	// final `py -3` interpreter tier (see
-	// discovery.InterpreterResolver.Resolve). Spawn passes the
+	// environment.DefaultResolver.Detect). Spawn passes the
 	// interpreter executable itself separately; Args() prepends these so
 	// the full invocation becomes e.g. `py -3 manage.py test ...` instead
 	// of a bare `py manage.py test ...` that silently drops the "-3".
