@@ -79,6 +79,9 @@ type fakeFallbackHandle struct {
 	done    chan struct{}
 	summary textparse.Summary
 	err     error
+
+	mu          sync.Mutex
+	cancelCalls int
 }
 
 func newFakeFallbackHandle(summary textparse.Summary, err error) *fakeFallbackHandle {
@@ -87,8 +90,30 @@ func newFakeFallbackHandle(summary textparse.Summary, err error) *fakeFallbackHa
 	return h
 }
 
+// newRunningFakeFallbackHandle returns a fakeFallbackHandle whose Done()
+// channel is deliberately left open, simulating a confirmed fallback
+// re-run still in fallback.PhaseRunning -- used by tests exercising
+// Cancel() while the fallback run is in flight (see
+// TestModel_QuitDuringFallbackRunning_CancelsFallbackHandle).
+func newRunningFakeFallbackHandle() *fakeFallbackHandle {
+	return &fakeFallbackHandle{done: make(chan struct{})}
+}
+
 func (f *fakeFallbackHandle) Done() <-chan struct{}              { return f.done }
 func (f *fakeFallbackHandle) Result() (textparse.Summary, error) { return f.summary, f.err }
+
+func (f *fakeFallbackHandle) Cancel() error {
+	f.mu.Lock()
+	f.cancelCalls++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeFallbackHandle) cancelCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancelCalls
+}
 
 // fakeTestRunner is a test double for TestRunner -- internal/ui depends
 // only on this interface, never internal/runner's concrete spawn pipeline,
@@ -1034,7 +1059,22 @@ func TestModel_FallbackConfirm_DiscardsLiveResultsAndDispatchesFallbackRun(t *te
 		t.Fatalf("Update(fallback.ConfirmedMsg{}) returned a nil cmd, want startFallbackRunCmd")
 	}
 
+	// startFallbackRunCmd returns as soon as the degraded re-run has
+	// started (mirrors runStartedMsg's own start-then-wait split) so the
+	// root Model can retain the live FallbackHandle -- see
+	// TestModel_QuitDuringFallbackRunning_CancelsFallbackHandle.
 	msg := cmd()
+	fbStarted, ok := msg.(fallbackStartedMsg)
+	if !ok {
+		t.Fatalf("cmd() = %T, want fallbackStartedMsg", msg)
+	}
+	updated, waitCmd := m.Update(fbStarted)
+	m = updated.(Model)
+	if waitCmd == nil {
+		t.Fatalf("Update(fallbackStartedMsg) returned a nil cmd, want waitForFallbackResult")
+	}
+
+	msg = waitCmd()
 	result, ok := msg.(fallbackResultMsg)
 	if !ok {
 		t.Fatalf("cmd() = %T, want fallbackResultMsg", msg)
@@ -1130,5 +1170,99 @@ func TestModel_FallbackResult_StaleGen_Ignored(t *testing.T) {
 
 	if m.fallbackScreen.Phase() != fallback.PhaseRunning {
 		t.Fatalf("fallbackScreen.Phase() after a stale-gen result = %v, want still PhaseRunning (result dropped)", m.fallbackScreen.Phase())
+	}
+}
+
+// TestModel_QuitDuringFallbackRunning_CancelsFallbackHandle closes the
+// orphaned-process gap flagged by sdd-verify (obs #76 WARNING): quitting
+// while a confirmed fallback re-run is still in fallback.PhaseRunning must
+// dispatch Cancel() on the live FallbackHandle alongside tea.Quit, mirroring
+// how the 'c' keybinding dispatches RunHandle.Cancel() for the primary run
+// (see TestModel_CancelKey_DispatchesCancelAndMarksRequested) -- otherwise
+// the spawned degraded-mode subprocess is orphaned with zero cleanup.
+func TestModel_QuitDuringFallbackRunning_CancelsFallbackHandle(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	fbHandle := newRunningFakeFallbackHandle()
+	runner.setFallbackHandle(fbHandle)
+
+	m := runningModel(t, runner)
+	m = fallbackTriggeredModel(t, m, pyshim.FallbackReasonZeroEvents)
+
+	updated, cmd := m.Update(fallback.ConfirmedMsg{})
+	m = updated.(Model)
+	if cmd == nil {
+		t.Fatalf("Update(fallback.ConfirmedMsg{}) returned a nil cmd, want startFallbackRunCmd")
+	}
+	started, ok := cmd().(fallbackStartedMsg)
+	if !ok {
+		t.Fatalf("cmd() = %T, want fallbackStartedMsg", started)
+	}
+	updated, _ = m.Update(started)
+	m = updated.(Model)
+
+	if m.fallbackScreen.Phase() != fallback.PhaseRunning {
+		t.Fatalf("fallbackScreen.Phase() = %v, want PhaseRunning", m.fallbackScreen.Phase())
+	}
+
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if quitCmd == nil {
+		t.Fatalf("Update() on ctrl+c during PhaseRunning returned a nil cmd, want a cancel+quit batch")
+	}
+
+	batch, ok := quitCmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("quitCmd() = %T, want tea.BatchMsg (cancel dispatch + tea.Quit)", batch)
+	}
+	var sawQuit bool
+	for _, sub := range batch {
+		if _, ok := sub().(tea.QuitMsg); ok {
+			sawQuit = true
+		}
+	}
+	if !sawQuit {
+		t.Fatalf("quit batch did not include tea.QuitMsg")
+	}
+
+	if fbHandle.cancelCount() != 1 {
+		t.Fatalf("fbHandle.cancelCount() = %d, want 1 (quitting during PhaseRunning must cancel the live fallback handle)", fbHandle.cancelCount())
+	}
+}
+
+// TestModel_QuitOutsideFallbackRunning_DoesNotTouchFallbackHandle proves the
+// new quit-time cancel dispatch is scoped to an active PhaseRunning fallback
+// run only -- quitting with no fallback flow in progress must still be the
+// plain, single tea.Quit cmd (matching TestModelUpdateQuit's expectations)
+// and must never call Cancel() on a handle from a completed fallback run.
+func TestModel_QuitOutsideFallbackRunning_DoesNotTouchFallbackHandle(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	fbHandle := newFakeFallbackHandle(textparse.Summary{Total: 1, Passed: 1, OK: true}, nil)
+	runner.setFallbackHandle(fbHandle)
+
+	m := runningModel(t, runner)
+	m = fallbackTriggeredModel(t, m, pyshim.FallbackReasonZeroEvents)
+	updated, cmd := m.Update(fallback.ConfirmedMsg{})
+	m = updated.(Model)
+	started := cmd().(fallbackStartedMsg)
+	updated, waitCmd := m.Update(started)
+	m = updated.(Model)
+	resultMsg := waitCmd()
+	updated, _ = m.Update(resultMsg)
+	m = updated.(Model)
+
+	if m.fallbackScreen.Phase() != fallback.PhaseSummary {
+		t.Fatalf("precondition: fallbackScreen.Phase() = %v, want PhaseSummary", m.fallbackScreen.Phase())
+	}
+
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if quitCmd == nil {
+		t.Fatalf("Update() on ctrl+c returned a nil cmd, want tea.Quit")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("quitCmd() = %T, want tea.QuitMsg directly (no fallback run in flight)", quitCmd())
+	}
+	if fbHandle.cancelCount() != 0 {
+		t.Fatalf("fbHandle.cancelCount() = %d, want 0 (fallback run already reached PhaseSummary, nothing to cancel)", fbHandle.cancelCount())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,6 +84,90 @@ func TestSpawnFallback_NoSummaryLine_SurfacesParseError(t *testing.T) {
 	}
 }
 
+// TestSpawnFallback_Cancel_TerminatesProcessPromptly closes the orphaned-
+// process gap flagged by sdd-verify (obs #76 WARNING): production wiring
+// previously passed context.Background() into SpawnFallback with no way to
+// ever cancel it, and FallbackRun exposed no Cancel() method at all -- a
+// user quitting the TUI mid-fallback-re-run left the spawned process
+// (here, one that sleeps far longer than any reasonable test timeout)
+// running forever. Cancel() must kill the direct process promptly instead
+// of the test having to wait out the full sleep, and must remain safe to
+// call again once Done() has already closed.
+func TestSpawnFallback_Cancel_TerminatesProcessPromptly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real subprocess SpawnFallback test in -short mode")
+	}
+
+	pythonExe := findFallbackRunPython(t)
+	dir := t.TempDir()
+	writeFakeManagePy(t, dir, fakeManagePySleepsIndefinitely)
+
+	cfg := Config{}
+	r := SpawnFallback(context.Background(), pythonExe, dir, cfg)
+
+	// Give the child process a moment to actually start before cancelling,
+	// so this genuinely proves an in-flight kill rather than racing the
+	// process's own startup.
+	time.Sleep(200 * time.Millisecond)
+
+	if err := r.Cancel(); err != nil {
+		t.Fatalf("Cancel() error = %v, want nil", err)
+	}
+
+	select {
+	case <-r.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Done() did not close within 5s of Cancel() -- process was not killed promptly (fake script sleeps 30s, so a hang here means Cancel() is a no-op)")
+	}
+
+	// The killed process produced no recognizable Django text report, so
+	// Result() must surface a parse error rather than a misleading
+	// zero-value "ran zero tests successfully" Summary.
+	if _, err := r.Result(); err == nil {
+		t.Fatalf("Result() error = nil after Cancel(), want a parse error (killed process produced no summary)")
+	}
+
+	// Cancel() must remain safe (idempotent, no panic) once Done() has
+	// already closed.
+	if err := r.Cancel(); err != nil {
+		t.Fatalf("Cancel() after Done() error = %v, want nil (idempotent)", err)
+	}
+}
+
+// TestSpawnFallback_Cancel_ConcurrentCallsAreSafe proves Cancel() tolerates
+// concurrent callers without a panic or double-close race (run with
+// -race, per the calling prompt's gate) -- e.g. the UI dispatching Cancel()
+// from a quit keypress while the run is independently reaching its own
+// terminal state at nearly the same instant.
+func TestSpawnFallback_Cancel_ConcurrentCallsAreSafe(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real subprocess SpawnFallback test in -short mode")
+	}
+
+	pythonExe := findFallbackRunPython(t)
+	dir := t.TempDir()
+	writeFakeManagePy(t, dir, fakeManagePySleepsIndefinitely)
+
+	cfg := Config{}
+	r := SpawnFallback(context.Background(), pythonExe, dir, cfg)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = r.Cancel()
+		}()
+	}
+	wg.Wait()
+
+	select {
+	case <-r.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Done() did not close within 5s of concurrent Cancel() calls")
+	}
+}
+
 func findFallbackRunPython(t *testing.T) string {
 	t.Helper()
 	candidates := []string{"python3", "python"}
@@ -124,4 +209,10 @@ const fakeManagePyNoSummary = `import sys
 sys.stderr.write("Traceback (most recent call last):\n")
 sys.stderr.write("ModuleNotFoundError: No module named 'django'\n")
 sys.exit(1)
+`
+
+const fakeManagePySleepsIndefinitely = `import sys
+import time
+time.sleep(30)
+sys.stderr.write("Ran 0 tests in 30.000s\n\nOK\n")
 `

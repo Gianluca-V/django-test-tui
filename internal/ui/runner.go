@@ -27,8 +27,12 @@ type RunHandle interface {
 // re-run: unlike RunHandle, it never streams live events -- Done() closes
 // once the process has exited and its output has been parsed, and Result()
 // then returns the parsed textparse.Summary (or the error that prevented
-// parsing it). internal/runner.FallbackRun satisfies this interface
-// structurally, the same way *runner.Run satisfies RunHandle.
+// parsing it). Cancel kills the spawned process (mirrors RunHandle.Cancel;
+// see internal/runner.FallbackRun.Cancel for why this is a single-process
+// kill rather than the full Job-Object tree-kill Run.Cancel provides --
+// closes the orphaned-process gap flagged by sdd-verify, obs #76 WARNING).
+// internal/runner.FallbackRun satisfies this interface structurally, the
+// same way *runner.Run satisfies RunHandle.
 //
 // textparse.Summary is a self-contained, OS-call-free data DTO (no
 // behavior to fake), the same category of leaf value type as pyshim.Event
@@ -37,6 +41,7 @@ type RunHandle interface {
 type FallbackHandle interface {
 	Done() <-chan struct{}
 	Result() (textparse.Summary, error)
+	Cancel() error
 }
 
 // TestRunner starts a new test run for the given dotted-path selection (an
@@ -119,7 +124,7 @@ func waitForFallback(handle RunHandle, gen int) tea.Cmd {
 	}
 }
 
-// fallbackResultMsg is produced by startFallbackRunCmd once the degraded
+// fallbackResultMsg is produced by waitForFallbackResult once the degraded
 // re-run (identified by gen) has finished and its output has been parsed
 // (or failed to parse).
 type fallbackResultMsg struct {
@@ -128,19 +133,50 @@ type fallbackResultMsg struct {
 	err     error
 }
 
+// fallbackStartedMsg is produced immediately once StartFallback has spawned
+// (or failed to spawn) the degraded re-run. Split out from the terminal
+// fallbackResultMsg -- mirroring runStartedMsg's own "start immediately,
+// stream/wait separately" pattern -- specifically so the root Model gets a
+// chance to retain the live FallbackHandle and dispatch Cancel() on it if
+// the user quits while the run is still in fallback.PhaseRunning (closes
+// the orphaned-process gap flagged by sdd-verify, obs #76 WARNING).
+type fallbackStartedMsg struct {
+	gen    int
+	handle FallbackHandle
+	err    error
+}
+
 // startFallbackRunCmd issues the degraded fallback re-run through the
-// injected TestRunner and blocks (inside its own tea.Cmd goroutine) until
-// it finishes -- unlike startRunCmd, which returns as soon as the live run
-// starts, the fallback path has no live progress to stream, so there is
-// nothing useful to report before the single terminal result.
+// injected TestRunner and returns as soon as it has started (or failed to
+// start) -- it deliberately does NOT block waiting for completion; see
+// waitForFallbackResult for the follow-up wait.
 func startFallbackRunCmd(r TestRunner, selection []string, gen int) tea.Cmd {
 	return func() tea.Msg {
 		handle, err := r.StartFallback(selection)
-		if err != nil {
-			return fallbackResultMsg{gen: gen, err: err}
-		}
+		return fallbackStartedMsg{gen: gen, handle: handle, err: err}
+	}
+}
+
+// waitForFallbackResult blocks (inside its own tea.Cmd goroutine) until
+// handle reaches Done(), then returns its parsed result as
+// fallbackResultMsg -- the fallback path has no live progress to stream, so
+// there is nothing useful to report before the single terminal result.
+func waitForFallbackResult(handle FallbackHandle, gen int) tea.Cmd {
+	return func() tea.Msg {
 		<-handle.Done()
 		summary, err := handle.Result()
 		return fallbackResultMsg{gen: gen, summary: summary, err: err}
+	}
+}
+
+// cancelFallbackCmd dispatches Cancel() on handle as a tea.Cmd -- mirrors
+// cancelRunCmd: cancellation may involve a real OS call (killing the
+// spawned process), so it must never run inline inside Update. Dispatched
+// when the user quits while a confirmed fallback re-run is still in
+// fallback.PhaseRunning, to avoid orphaning the spawned process.
+func cancelFallbackCmd(handle FallbackHandle) tea.Cmd {
+	return func() tea.Msg {
+		_ = handle.Cancel()
+		return nil
 	}
 }

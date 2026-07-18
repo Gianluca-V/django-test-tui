@@ -134,8 +134,15 @@ type Model struct {
 	// fallbackScreen is the fallback confirmation prompt/running/summary
 	// sub-model (see internal/ui/fallback), activated by a fallbackSignalMsg
 	// once one of the three fallback triggers fires. Its zero value is
-	// inactive.
+	// inactive. fallbackHandle is the live FallbackHandle for a confirmed
+	// fallback re-run currently in fallback.PhaseRunning -- nil whenever no
+	// fallback run is in flight (before confirm, and again once
+	// fallbackResultMsg lands). Retained specifically so quitting while
+	// PhaseRunning can dispatch Cancel() on it instead of orphaning the
+	// spawned process (see cancelFallbackCmd; closes the gap flagged by
+	// sdd-verify, obs #76 WARNING).
 	fallbackScreen fallback.Model
+	fallbackHandle FallbackHandle
 
 	width, height int
 }
@@ -269,16 +276,37 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.screen = ScreenRun
 		return m, nil
 
+	case fallbackStartedMsg:
+		if msg.gen != m.runGen {
+			return m, nil
+		}
+		if msg.err != nil {
+			// Nothing was ever spawned; go straight to the terminal result
+			// so the summary phase surfaces the start error, same as any
+			// other fallbackResultMsg failure.
+			return m, func() tea.Msg { return fallbackResultMsg{gen: msg.gen, err: msg.err} }
+		}
+		m.fallbackHandle = msg.handle
+		return m, waitForFallbackResult(msg.handle, msg.gen)
+
 	case fallbackResultMsg:
 		if msg.gen != m.runGen {
 			return m, nil
 		}
+		m.fallbackHandle = nil
 		m.fallbackScreen = m.fallbackScreen.SetResult(msg.summary, msg.err)
 		return m, nil
 
 	case tea.KeyMsg:
 		switch {
 		case key.Matches(msg, m.keys.Quit):
+			if m.fallbackHandle != nil && m.fallbackScreen.Active() && m.fallbackScreen.Phase() == fallback.PhaseRunning {
+				// A confirmed fallback re-run is still in flight -- cancel
+				// it before quitting so the spawned degraded-mode
+				// subprocess is never orphaned (see cancelFallbackCmd;
+				// closes the gap flagged by sdd-verify, obs #76 WARNING).
+				return m, tea.Batch(cancelFallbackCmd(m.fallbackHandle), tea.Quit)
+			}
 			return m, tea.Quit
 		case key.Matches(msg, m.keys.Help):
 			m.help.ShowAll = !m.help.ShowAll
