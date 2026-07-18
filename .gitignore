@@ -26,3 +26,4 @@ Thumbs.db
 
 # Tooling metadata
 .atl/
+.codegraph/
