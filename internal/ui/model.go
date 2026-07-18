@@ -300,12 +300,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch {
 		case key.Matches(msg, m.keys.Quit):
+			var cancelCmds []tea.Cmd
+			if m.runHandle != nil && m.runScreen.State() == runscreen.StateRunning {
+				// The primary run is still in flight -- cancel it before
+				// quitting so the spawned "manage.py test" subprocess (and
+				// its tree) is never orphaned. This mirrors the fallback
+				// quit-cancel below; on Windows the OS Job Object's
+				// KILL_ON_JOB_CLOSE semantics happen to mask this leak
+				// incidentally, but Linux has no equivalent auto-kill-on
+				// -parent-exit for a Setpgid process group, so without this
+				// dispatch the subprocess is reparented to init and keeps
+				// running (RunHandle.Cancel() is idempotent, so this is
+				// also safe to call alongside the explicit 'c' cancel key).
+				cancelCmds = append(cancelCmds, cancelRunCmd(m.runHandle))
+			}
 			if m.fallbackHandle != nil && m.fallbackScreen.Active() && m.fallbackScreen.Phase() == fallback.PhaseRunning {
 				// A confirmed fallback re-run is still in flight -- cancel
 				// it before quitting so the spawned degraded-mode
 				// subprocess is never orphaned (see cancelFallbackCmd;
 				// closes the gap flagged by sdd-verify, obs #76 WARNING).
-				return m, tea.Batch(cancelFallbackCmd(m.fallbackHandle), tea.Quit)
+				cancelCmds = append(cancelCmds, cancelFallbackCmd(m.fallbackHandle))
+			}
+			if len(cancelCmds) > 0 {
+				return m, tea.Batch(append(cancelCmds, tea.Quit)...)
 			}
 			return m, tea.Quit
 		case key.Matches(msg, m.keys.Help):

@@ -1266,3 +1266,104 @@ func TestModel_QuitOutsideFallbackRunning_DoesNotTouchFallbackHandle(t *testing.
 		t.Fatalf("fbHandle.cancelCount() = %d, want 0 (fallback run already reached PhaseSummary, nothing to cancel)", fbHandle.cancelCount())
 	}
 }
+
+// TestModel_QuitDuringPrimaryRunning_CancelsRunHandle closes the orphaned
+// -process gap on the primary run path (symmetric to
+// TestModel_QuitDuringFallbackRunning_CancelsFallbackHandle, which closed
+// the analogous gap on the fallback path): quitting while the primary run
+// screen is still in runscreen.StateRunning must dispatch Cancel() on the
+// live RunHandle alongside tea.Quit, mirroring how the 'c' keybinding
+// dispatches it (see TestModel_CancelKey_DispatchesCancelAndMarksRequested)
+// -- otherwise, on platforms without an OS-level kill-on-parent-exit
+// mechanism (Linux), the spawned "manage.py test" subprocess is orphaned
+// with zero cleanup. Covers both quit keybindings (ctrl+c and q).
+func TestModel_QuitDuringPrimaryRunning_CancelsRunHandle(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  tea.KeyMsg
+	}{
+		{name: "ctrl+c cancels and quits", msg: tea.KeyMsg{Type: tea.KeyCtrlC}},
+		{name: "q cancels and quits", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handle := newFakeRunHandle()
+			runner := &fakeTestRunner{handle: handle}
+			m := runningModel(t, runner)
+
+			_, quitCmd := m.Update(tt.msg)
+			if quitCmd == nil {
+				t.Fatalf("Update() during an active primary run returned a nil cmd, want a cancel+quit batch")
+			}
+
+			batch, ok := quitCmd().(tea.BatchMsg)
+			if !ok {
+				t.Fatalf("quitCmd() = %T, want tea.BatchMsg (cancel dispatch + tea.Quit)", quitCmd())
+			}
+			var sawQuit bool
+			for _, sub := range batch {
+				if _, ok := sub().(tea.QuitMsg); ok {
+					sawQuit = true
+				}
+			}
+			if !sawQuit {
+				t.Fatalf("quit batch did not include tea.QuitMsg")
+			}
+
+			if handle.cancelCount() != 1 {
+				t.Fatalf("handle.cancelCount() = %d, want 1 (quitting during an active run must cancel the live RunHandle)", handle.cancelCount())
+			}
+		})
+	}
+}
+
+// TestModel_QuitOutsidePrimaryRunning_DoesNotTouchRunHandle proves the new
+// quit-time cancel dispatch is scoped to an active (StateRunning) primary
+// run only -- quitting with no run ever started must still be the plain,
+// single tea.Quit cmd (matching TestModelUpdateQuit's expectations) and
+// must never call Cancel() on a handle.
+func TestModel_QuitOutsidePrimaryRunning_DoesNotTouchRunHandle(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := readyModel(runner) // no run started yet -- m.runHandle is nil
+
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if quitCmd == nil {
+		t.Fatalf("Update() on ctrl+c returned a nil cmd, want tea.Quit")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("quitCmd() = %T, want tea.QuitMsg directly (no run in flight)", quitCmd())
+	}
+	if handle.cancelCount() != 0 {
+		t.Fatalf("handle.cancelCount() = %d, want 0 (no run active, nothing to cancel)", handle.cancelCount())
+	}
+}
+
+// TestModel_QuitAfterPrimaryRunCompleted_DoesNotTouchRunHandle proves the
+// quit-time cancel dispatch does not fire once the run has already reached
+// a terminal state -- there is nothing left to cancel, and re-cancelling a
+// finished handle would be pointless (though harmless, since Cancel() is
+// idempotent on the runner side).
+func TestModel_QuitAfterPrimaryRunCompleted_DoesNotTouchRunHandle(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Closed: true})
+	m = updated.(Model)
+	if m.runScreen.State() == runscreen.StateRunning {
+		t.Fatalf("precondition: runScreen.State() is still StateRunning after a closed channel event")
+	}
+
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if quitCmd == nil {
+		t.Fatalf("Update() on ctrl+c returned a nil cmd, want tea.Quit")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("quitCmd() = %T, want tea.QuitMsg directly (run already completed)", quitCmd())
+	}
+	if handle.cancelCount() != 0 {
+		t.Fatalf("handle.cancelCount() = %d, want 0 (run already completed, nothing to cancel)", handle.cancelCount())
+	}
+}
