@@ -56,7 +56,17 @@ func (c Config) Args() []string {
 // other existing entry (including any existing PYTHONPATH value, via
 // pyshim.BuildPYTHONPATH) unchanged. Every other variable -- notably
 // DJANGO_SETTINGS_MODULE -- passes through untouched.
+//
+// A nil Extracted (the fallback re-run's Config never injects the NDJSON
+// shim, see FallbackArgs) means there is no shim directory to prepend --
+// Env() returns BaseEnv unchanged rather than dereferencing a nil pointer.
 func (c Config) Env() []string {
+	if c.Extracted == nil {
+		out := make([]string, len(c.BaseEnv))
+		copy(out, c.BaseEnv)
+		return out
+	}
+
 	out := make([]string, 0, len(c.BaseEnv)+1)
 	existingPythonPath := ""
 	for _, kv := range c.BaseEnv {
@@ -68,4 +78,19 @@ func (c Config) Env() []string {
 	}
 	out = append(out, "PYTHONPATH="+pyshim.BuildPYTHONPATH(existingPythonPath, c.Extracted.Dir))
 	return out
+}
+
+// FallbackArgs assembles the invocation argv for a degraded fallback
+// re-run (see design: "Fallback triggers" -> "invoking
+// internal/runner/textparse"): the same selection, but WITHOUT the NDJSON
+// --testrunner flag -- Django's default TextTestRunner then produces plain
+// text output for internal/runner/textparse.Parse to consume post-hoc.
+// -v0 is deliberately not passed either, since the default verbosity (1) is
+// what carries the FAIL:/ERROR: sections and per-test dots textparse relies
+// on.
+func (c Config) FallbackArgs() []string {
+	args := make([]string, 0, len(c.InterpreterArgs)+2+len(c.Selection))
+	args = append(args, c.InterpreterArgs...)
+	args = append(args, "manage.py", "test")
+	return append(args, c.Selection...)
 }

@@ -113,6 +113,45 @@ func TestConfig_Env_PrependsToExistingPYTHONPATH(t *testing.T) {
 	}
 }
 
+// TestConfig_FallbackArgs_OmitsTestrunnerFlag covers the degraded fallback
+// re-run's invocation (see design: "Fallback triggers" -> "invoking
+// internal/runner/textparse"): the same selection, but WITHOUT the NDJSON
+// --testrunner flag or -v0, so Django's default TextTestRunner produces
+// plain text output for textparse.Parse.
+func TestConfig_FallbackArgs_OmitsTestrunnerFlag(t *testing.T) {
+	cfg := Config{Selection: []string{"app.tests.TestCase.test_method"}}
+	got := cfg.FallbackArgs()
+	want := []string{"manage.py", "test", "app.tests.TestCase.test_method"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("FallbackArgs() = %v, want %v", got, want)
+	}
+}
+
+// TestConfig_FallbackArgs_PrependsInterpreterArgs triangulates the
+// InterpreterArgs prepend behavior FallbackArgs shares with Args().
+func TestConfig_FallbackArgs_PrependsInterpreterArgs(t *testing.T) {
+	cfg := Config{InterpreterArgs: []string{"-3"}}
+	got := cfg.FallbackArgs()
+	want := []string{"-3", "manage.py", "test"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("FallbackArgs() = %v, want %v", got, want)
+	}
+}
+
+// TestConfig_Env_NilExtracted_SkipsPYTHONPATHPatch covers the fallback
+// re-run's Config: it never injects the NDJSON shim, so Extracted is nil --
+// Env() must fall back to returning BaseEnv unchanged rather than
+// dereferencing a nil Extracted (the normal live-run path always has a
+// non-nil Extracted from pyshim.Extract()).
+func TestConfig_Env_NilExtracted_SkipsPYTHONPATHPatch(t *testing.T) {
+	cfg := Config{BaseEnv: []string{"PATH=/usr/bin", "PYTHONPATH=/existing/path"}}
+	got := cfg.Env()
+	want := []string{"PATH=/usr/bin", "PYTHONPATH=/existing/path"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Env() = %v, want %v (unchanged BaseEnv)", got, want)
+	}
+}
+
 func TestConfig_Env_PassesThroughDjangoSettingsModuleUnchanged(t *testing.T) {
 	cfg := Config{
 		Extracted: &pyshim.Extracted{Dir: "/tmp/shimdir"},
