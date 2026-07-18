@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/x/exp/teatest"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
@@ -125,14 +126,17 @@ type fakeTestRunner struct {
 	fallbackHandle FallbackHandle
 	fallbackErr    error
 
-	mu                  sync.Mutex
-	startedWith         [][]string
-	startedFallbackWith [][]string
+	mu                      sync.Mutex
+	startedWith             [][]string
+	startedProfiles         []environment.Profile
+	startedFallbackWith     [][]string
+	startedFallbackProfiles []environment.Profile
 }
 
-func (f *fakeTestRunner) Start(selection []string) (RunHandle, error) {
+func (f *fakeTestRunner) Start(selection []string, profile environment.Profile) (RunHandle, error) {
 	f.mu.Lock()
 	f.startedWith = append(f.startedWith, append([]string(nil), selection...))
+	f.startedProfiles = append(f.startedProfiles, profile)
 	handle := f.handle
 	f.mu.Unlock()
 	if f.err != nil {
@@ -141,15 +145,38 @@ func (f *fakeTestRunner) Start(selection []string) (RunHandle, error) {
 	return handle, nil
 }
 
-func (f *fakeTestRunner) StartFallback(selection []string) (FallbackHandle, error) {
+func (f *fakeTestRunner) StartFallback(selection []string, profile environment.Profile) (FallbackHandle, error) {
 	f.mu.Lock()
 	f.startedFallbackWith = append(f.startedFallbackWith, append([]string(nil), selection...))
+	f.startedFallbackProfiles = append(f.startedFallbackProfiles, profile)
 	handle := f.fallbackHandle
 	f.mu.Unlock()
 	if f.fallbackErr != nil {
 		return nil, f.fallbackErr
 	}
 	return handle, nil
+}
+
+// lastProfile returns the environment.Profile passed to the most recent
+// Start() call, or the zero value if Start was never called.
+func (f *fakeTestRunner) lastProfile() environment.Profile {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.startedProfiles) == 0 {
+		return environment.Profile{}
+	}
+	return f.startedProfiles[len(f.startedProfiles)-1]
+}
+
+// lastFallbackProfile returns the environment.Profile passed to the most
+// recent StartFallback() call, or the zero value if it was never called.
+func (f *fakeTestRunner) lastFallbackProfile() environment.Profile {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.startedFallbackProfiles) == 0 {
+		return environment.Profile{}
+	}
+	return f.startedFallbackProfiles[len(f.startedFallbackProfiles)-1]
 }
 
 func (f *fakeTestRunner) setFallbackHandle(h FallbackHandle) {
@@ -338,20 +365,24 @@ func TestModel_ScreenCycling_NextAndPrev(t *testing.T) {
 	}
 
 	m = next(m)
+	if m.screen != ScreenEnvironment {
+		t.Fatalf("after 1 tab, screen = %v, want ScreenEnvironment", m.screen)
+	}
+	m = next(m)
 	if m.screen != ScreenRun {
-		t.Fatalf("after 1 tab, screen = %v, want ScreenRun", m.screen)
+		t.Fatalf("after 2 tabs, screen = %v, want ScreenRun", m.screen)
 	}
 	m = next(m)
 	if m.screen != ScreenVerbose {
-		t.Fatalf("after 2 tabs, screen = %v, want ScreenVerbose", m.screen)
+		t.Fatalf("after 3 tabs, screen = %v, want ScreenVerbose", m.screen)
 	}
 	m = next(m)
 	if m.screen != ScreenHistory {
-		t.Fatalf("after 3 tabs, screen = %v, want ScreenHistory", m.screen)
+		t.Fatalf("after 4 tabs, screen = %v, want ScreenHistory", m.screen)
 	}
 	m = next(m)
 	if m.screen != ScreenDiscovery {
-		t.Fatalf("after 4 tabs, screen = %v, want wraparound to ScreenDiscovery", m.screen)
+		t.Fatalf("after 5 tabs, screen = %v, want wraparound to ScreenDiscovery", m.screen)
 	}
 
 	m = prev(m)
@@ -369,8 +400,11 @@ func TestModel_KeyRouting_OnlyReachesTreeOnDiscoveryScreen(t *testing.T) {
 	updated, _ := m.Update(treeDiscoveredMsg{tree: smallDiscoveredTree()})
 	m = updated.(Model)
 
-	// Switch away from the discovery screen, then send a tree-only key
-	// (space toggles selection).
+	// Switch away from the discovery screen (two tabs: Environment was
+	// added to the tab cycle in PR3, one stop before Run), then send a
+	// tree-only key (space toggles selection).
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(Model)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = updated.(Model)
 	if m.screen != ScreenRun {
@@ -389,9 +423,12 @@ func TestModel_KeyRouting_OnlyReachesTreeOnDiscoveryScreen(t *testing.T) {
 		t.Fatalf("space key on ScreenRun mutated the tree selection (before=%v after=%v), want it ignored", beforeRows[0].Sel, afterRows[0].Sel)
 	}
 
-	// Switch back to discovery (one shift+tab: Run -> Discovery is the
-	// direct inverse of the earlier Discovery -> Run tab press): the same
-	// key must now reach the tree.
+	// Switch back to discovery (two shift+tabs: Run -> Environment ->
+	// Discovery is the direct inverse of the earlier Discovery ->
+	// Environment -> Run tab presses): the same key must now reach the
+	// tree.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	m = updated.(Model)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
 	m = updated.(Model)
 	if m.screen != ScreenDiscovery {
@@ -407,9 +444,10 @@ func TestModel_KeyRouting_OnlyReachesTreeOnDiscoveryScreen(t *testing.T) {
 }
 
 // TestModel_Navigation_StateRetainedAcrossScreenSwitches is the teatest
-// navigation flow required by task 1d.2: switching discovery/run/verbose/
-// history screens must not lose the discovery screen's tree cursor state.
-// History was added to the tab cycle in PR2 (run-history) -- this test was
+// navigation flow required by task 1d.2: switching discovery/environment/
+// run/verbose/history screens must not lose the discovery screen's tree
+// cursor state. History was added to the tab cycle in PR2 (run-history);
+// Environment was added in PR3 (environment manager) -- this test was
 // extended accordingly, one more tab stop before wrapping back to
 // Discovery.
 func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
@@ -429,6 +467,14 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	// Move the tree cursor down once (onto the FooTest class row) before
 	// switching screens away.
 	tm.Send(tea.KeyMsg{Type: tea.KeyDown})
+
+	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
+	// No environment resolver is wired in this test (navigation only) --
+	// the picker screen's seeded "loaded, zero interpreters" default (see
+	// NewModel) renders its empty-detection state.
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return bytes.Contains(bts, []byte("no Python interpreter found"))
+	}, teatest.WithDuration(2*time.Second))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {

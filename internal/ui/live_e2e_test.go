@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/exp/teatest"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
@@ -23,10 +24,11 @@ import (
 // production wiring (project detection -> interpreter resolution -> AST
 // scan / shim extraction + Spawn), duplicated here rather than imported
 // because they are unexported in package main. This is the ONLY place in
-// internal/ui that imports internal/runner/internal/discovery's concrete
-// types directly -- and only from a _test.go file -- internal/ui's
-// production code depends solely on the Discoverer/TestRunner interfaces
-// (see design: "UI depends on interfaces, not concretes").
+// internal/ui that imports internal/runner/internal/discovery/
+// internal/environment's concrete types directly -- and only from a
+// _test.go file -- internal/ui's production code depends solely on the
+// Discoverer/TestRunner/environment.Resolver interfaces (see design: "UI
+// depends on interfaces, not concretes").
 type realProjectDiscoverer struct {
 	dir string
 }
@@ -36,11 +38,12 @@ func (d realProjectDiscoverer) Discover() (discovery.Tree, error) {
 	if err != nil {
 		return discovery.Tree{}, err
 	}
-	interp, err := discovery.InterpreterResolver{}.Resolve(root)
+	interps, err := (environment.DefaultResolver{ProjectDir: root}).Detect()
 	if err != nil {
 		return discovery.Tree{}, err
 	}
-	return discovery.Scan(interp, root)
+	interp := interps[0]
+	return discovery.Scan(discovery.Interpreter{Path: interp.Path, Args: interp.Args}, root)
 }
 
 type realProjectRunner struct {
@@ -48,12 +51,12 @@ type realProjectRunner struct {
 	dir       string
 }
 
-func (r realProjectRunner) StartFallback(selection []string) (FallbackHandle, error) {
+func (r realProjectRunner) StartFallback(selection []string, profile environment.Profile) (FallbackHandle, error) {
 	cfg := runner.Config{Selection: selection, BaseEnv: os.Environ()}
 	return runner.SpawnFallback(context.Background(), r.pythonExe, r.dir, cfg), nil
 }
 
-func (r realProjectRunner) Start(selection []string) (RunHandle, error) {
+func (r realProjectRunner) Start(selection []string, profile environment.Profile) (RunHandle, error) {
 	extracted, err := pyshim.Extract()
 	if err != nil {
 		return nil, err

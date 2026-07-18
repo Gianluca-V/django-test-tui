@@ -3,6 +3,7 @@ package ui
 import (
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
 )
@@ -46,23 +47,29 @@ type FallbackHandle interface {
 
 // TestRunner starts a new test run for the given dotted-path selection (an
 // empty selection means "run everything", matching
-// internal/runner.Config.Selection's own contract), and separately starts a
-// degraded fallback re-run once the user has confirmed one (see
-// internal/ui/fallback). internal/ui depends only on this interface;
-// cmd/runner wires the real discovery + spawn pipeline into it, tests use a
-// fake.
+// internal/runner.Config.Selection's own contract) using profile (the
+// zero value means "no explicit environment selection -- auto-detect", see
+// environment.Profile), and separately starts a degraded fallback re-run
+// once the user has confirmed one (see internal/ui/fallback). internal/ui
+// depends only on this interface; cmd/runner wires the real discovery +
+// spawn pipeline into it, tests use a fake.
 type TestRunner interface {
-	Start(selection []string) (RunHandle, error)
-	StartFallback(selection []string) (FallbackHandle, error)
+	Start(selection []string, profile environment.Profile) (RunHandle, error)
+	StartFallback(selection []string, profile environment.Profile) (FallbackHandle, error)
 }
 
 // runStartedMsg is the terminal message produced by startRunCmd: either a
 // live RunHandle for the just-spawned run, or an error describing why the
 // run could not be started (e.g. no interpreter found, shim extraction
-// failed).
+// failed). profile is carried forward unchanged from the dispatch-time
+// argument (not re-read from the root model's current selection at
+// receipt time) so a confirmed fallback re-run replays the exact
+// environment the original run used, even if the user has since changed
+// the picker's selection.
 type runStartedMsg struct {
 	gen       int
 	selection []string
+	profile   environment.Profile
 	handle    RunHandle
 	err       error
 }
@@ -70,10 +77,10 @@ type runStartedMsg struct {
 // startRunCmd runs the injected TestRunner as a tea.Cmd -- starting a run
 // spawns a real subprocess, so it must never run inline inside Update, per
 // the bubbletea-tui skill's hard rule on long-running work.
-func startRunCmd(r TestRunner, selection []string, gen int) tea.Cmd {
+func startRunCmd(r TestRunner, selection []string, profile environment.Profile, gen int) tea.Cmd {
 	return func() tea.Msg {
-		handle, err := r.Start(selection)
-		return runStartedMsg{gen: gen, selection: selection, handle: handle, err: err}
+		handle, err := r.Start(selection, profile)
+		return runStartedMsg{gen: gen, selection: selection, profile: profile, handle: handle, err: err}
 	}
 }
 
@@ -149,10 +156,11 @@ type fallbackStartedMsg struct {
 // startFallbackRunCmd issues the degraded fallback re-run through the
 // injected TestRunner and returns as soon as it has started (or failed to
 // start) -- it deliberately does NOT block waiting for completion; see
-// waitForFallbackResult for the follow-up wait.
-func startFallbackRunCmd(r TestRunner, selection []string, gen int) tea.Cmd {
+// waitForFallbackResult for the follow-up wait. profile is the original
+// run's profile (see runStartedMsg), reused unchanged for the re-run.
+func startFallbackRunCmd(r TestRunner, selection []string, profile environment.Profile, gen int) tea.Cmd {
 	return func() tea.Msg {
-		handle, err := r.StartFallback(selection)
+		handle, err := r.StartFallback(selection, profile)
 		return fallbackStartedMsg{gen: gen, handle: handle, err: err}
 	}
 }

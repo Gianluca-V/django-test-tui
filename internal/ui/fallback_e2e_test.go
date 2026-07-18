@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/exp/teatest"
 
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
@@ -29,13 +30,13 @@ type brokenTestrunnerRunner struct {
 	emptyShimDir string
 }
 
-func (r brokenTestrunnerRunner) Start(selection []string) (RunHandle, error) {
+func (r brokenTestrunnerRunner) Start(selection []string, profile environment.Profile) (RunHandle, error) {
 	extracted := &pyshim.Extracted{Dir: r.emptyShimDir, PackageName: "runnershim_broken"}
 	cfg := runner.Config{Extracted: extracted, Selection: selection, BaseEnv: os.Environ()}
 	return runner.Spawn(context.Background(), r.pythonExe, r.dir, cfg)
 }
 
-func (r brokenTestrunnerRunner) StartFallback(selection []string) (FallbackHandle, error) {
+func (r brokenTestrunnerRunner) StartFallback(selection []string, profile environment.Profile) (FallbackHandle, error) {
 	cfg := runner.Config{Selection: selection, BaseEnv: os.Environ()}
 	return runner.SpawnFallback(context.Background(), r.pythonExe, r.dir, cfg), nil
 }

@@ -5,6 +5,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 )
@@ -65,10 +66,10 @@ func saveRunCmd(store persistence.Store, rec persistence.RunRecord) tea.Cmd {
 // buildRunRecord assembles a persistence.RunRecord from a just-completed
 // run screen's final state (see design: "runs table... mirrors run_end
 // counters 1:1" and "test_results(id,run_id FK,node_id,outcome,
-// duration_ms,traceback)"). envProfile is always "" in this phase --
-// environment profiles are Phase 3 scope (internal/environment does not
-// exist yet); the schema column already exists for that future use.
-func buildRunRecord(selection []string, startedAt time.Time, durationMs int64, rs runscreen.Model) persistence.RunRecord {
+// duration_ms,traceback)"). EnvProfile is profile.Label() -- the zero-value
+// environment.Profile{} (no explicit picker selection) labels as "",
+// matching this column's pre-Phase-3 behavior exactly.
+func buildRunRecord(selection []string, profile environment.Profile, startedAt time.Time, durationMs int64, rs runscreen.Model) persistence.RunRecord {
 	rows := rs.Rows()
 	results := make([]persistence.TestResultRecord, 0, len(rows))
 	for _, row := range rows {
@@ -86,7 +87,7 @@ func buildRunRecord(selection []string, startedAt time.Time, durationMs int64, r
 		StartedAt:           startedAt,
 		DurationMs:          durationMs,
 		Selection:           selection,
-		EnvProfile:          "",
+		EnvProfile:          profile.Label(),
 		Passed:              counts.Passed,
 		Failed:              counts.Failed,
 		Errored:             counts.Errored,

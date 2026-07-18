@@ -14,9 +14,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/history"
+	"github.com/gianluca-v/django-test-tui/internal/ui/picker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 	"github.com/gianluca-v/django-test-tui/internal/ui/tree"
 	"github.com/gianluca-v/django-test-tui/internal/ui/verbose"
@@ -30,6 +32,11 @@ type Screen int
 
 const (
 	ScreenDiscovery Screen = iota
+	// ScreenEnvironment is the environment picker (spec:
+	// environment-manager, thin slice -- see internal/ui/picker): it sits
+	// right after Discovery in the tab cycle, since picking an
+	// interpreter/settings-module profile is naturally a pre-run step.
+	ScreenEnvironment
 	ScreenRun
 	ScreenVerbose
 	// ScreenHistory lists persisted past runs (see internal/persistence
@@ -46,10 +53,13 @@ const (
 	ScreenFallback
 )
 
-// next cycles forward: discovery -> run -> verbose -> history -> discovery.
+// next cycles forward: discovery -> environment -> run -> verbose ->
+// history -> discovery.
 func (s Screen) next() Screen {
 	switch s {
 	case ScreenDiscovery:
+		return ScreenEnvironment
+	case ScreenEnvironment:
 		return ScreenRun
 	case ScreenRun:
 		return ScreenVerbose
@@ -60,7 +70,8 @@ func (s Screen) next() Screen {
 	}
 }
 
-// prev cycles backward: discovery -> history -> verbose -> run -> discovery.
+// prev cycles backward: discovery -> history -> verbose -> run ->
+// environment -> discovery.
 func (s Screen) prev() Screen {
 	switch s {
 	case ScreenDiscovery:
@@ -69,6 +80,8 @@ func (s Screen) prev() Screen {
 		return ScreenVerbose
 	case ScreenVerbose:
 		return ScreenRun
+	case ScreenRun:
+		return ScreenEnvironment
 	default:
 		return ScreenDiscovery
 	}
@@ -78,6 +91,8 @@ func (s Screen) label() string {
 	switch s {
 	case ScreenDiscovery:
 		return "Discovery"
+	case ScreenEnvironment:
+		return "Environment"
 	case ScreenRun:
 		return "Run"
 	case ScreenVerbose:
@@ -134,9 +149,13 @@ type Model struct {
 	// captured so a confirmed fallback re-run (see fallbackScreen below)
 	// can re-issue the exact same selection through
 	// TestRunner.StartFallback, and so a completed run can be persisted
-	// with the selection it ran (see buildRunRecord). runStartedAt is
-	// stamped from clock() when the run starts, used to compute the
-	// persisted run's duration_ms once it completes.
+	// with the selection it ran (see buildRunRecord). runProfile is the
+	// same capture for the environment.Profile the run started with (see
+	// envProfile below) -- a fallback re-run must replay the exact
+	// environment the original run used, even if the user has since
+	// changed the picker's selection. runStartedAt is stamped from clock()
+	// when the run starts, used to compute the persisted run's
+	// duration_ms once it completes.
 	runner       TestRunner
 	runHandle    RunHandle
 	runGen       int
@@ -144,7 +163,23 @@ type Model struct {
 	runStartErr  error
 	runNote      string
 	runSelection []string
+	runProfile   environment.Profile
 	runStartedAt time.Time
+
+	// envResolver detects available interpreters/settings-module
+	// candidates and is the environment picker screen's data source (see
+	// internal/environment and internal/ui/picker). A nil envResolver
+	// (the default, until WithEnvironment is called) makes environment
+	// detection a no-op -- internal/ui depends only on the
+	// environment.Resolver interface, never a concrete implementation
+	// (design: "UI depends on interfaces, not concretes"). envProfile is
+	// the currently confirmed profile (zero value = no explicit
+	// selection, callers fall back to auto-detection), applied to every
+	// freshly dispatched run (see startRunFromSelection/rerunFailed).
+	// pickerScreen renders whatever has been detected/confirmed so far.
+	envResolver  environment.Resolver
+	envProfile   environment.Profile
+	pickerScreen picker.Model
 
 	// store persists completed primary runs and is the history screen's
 	// data source (see internal/persistence and internal/ui/history). A
@@ -207,7 +242,15 @@ func NewModel(d Discoverer, r TestRunner) Model {
 		// wired and Init() resolves, historyLoadedMsg overwrites this
 		// with the real list (or a real load error).
 		historyScreen: history.New().SetRuns(nil, nil),
-		clock:         time.Now,
+		// Seeded as "loaded, zero interpreters" rather than picker.New()'s
+		// own perpetual "detecting..." default -- mirrors historyScreen's
+		// own seeding above (see PR2's precedent: a Model with no resolver
+		// wired, or before Init()'s detectEnvironmentCmd resolves, would
+		// otherwise show "detecting environment..." forever). Once a
+		// resolver IS wired and Init() resolves, the real envDetectedMsg
+		// overwrites this seed.
+		pickerScreen: picker.New().SetDetected(nil, nil, nil),
+		clock:        time.Now,
 	}
 }
 
@@ -222,6 +265,16 @@ const defaultTreeHeight = 20
 // fake persistence.Store.
 func (m Model) WithStore(store persistence.Store) Model {
 	m.store = store
+	return m
+}
+
+// WithEnvironment returns m with resolver wired in as the environment
+// picker's interpreter/settings-module detection backend. A nil resolver
+// (the default) makes environment detection a no-op -- e.g. a test that
+// doesn't exercise the environment picker at all. cmd/runner wires the
+// real environment.DefaultResolver-backed adapter; tests use a fake.
+func (m Model) WithEnvironment(resolver environment.Resolver) Model {
+	m.envResolver = resolver
 	return m
 }
 
@@ -255,6 +308,9 @@ func (m Model) Init() tea.Cmd {
 	if m.store != nil {
 		cmds = append(cmds, loadHistoryCmd(m.store))
 	}
+	if m.envResolver != nil {
+		cmds = append(cmds, detectEnvironmentCmd(m.envResolver))
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -269,6 +325,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.tree = m.tree.SetHeight(treeViewHeight(msg.Height))
 		m.verboseScreen = m.verboseScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		m.historyScreen = m.historyScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
+		m.pickerScreen = m.pickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		return m, nil
 
 	case treeDiscoveredMsg:
@@ -295,6 +352,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runStartErr = nil
 		m.runHandle = msg.handle
 		m.runSelection = msg.selection
+		m.runProfile = msg.profile
 		m.runStartedAt = m.now()
 		m.runScreen = runscreen.New(msg.selection, msg.gen, msg.handle.Events())
 		m.screen = ScreenRun
@@ -320,7 +378,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// deliberately NOT persisted (spec: run-history only covers
 		// completed runs; see design's terminal-state distinctions).
 		if wasRunning && m.runScreen.State() == runscreen.StateCompleted && m.store != nil {
-			rec := buildRunRecord(m.runSelection, m.runStartedAt, m.now().Sub(m.runStartedAt).Milliseconds(), m.runScreen)
+			rec := buildRunRecord(m.runSelection, m.runProfile, m.runStartedAt, m.now().Sub(m.runStartedAt).Milliseconds(), m.runScreen)
 			cmd = tea.Batch(cmd, saveRunCmd(m.store, rec))
 		}
 		return m, cmd
@@ -346,6 +404,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case historyDetailLoadedMsg:
 		m.historyScreen = m.historyScreen.SetDetail(msg.detail, msg.ok, msg.err)
+		return m, nil
+
+	case envDetectedMsg:
+		m.pickerScreen = m.pickerScreen.SetDetected(msg.interpreters, msg.settingsCandidates, msg.err)
 		return m, nil
 
 	case spinner.TickMsg:
@@ -381,7 +443,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runScreen = runscreen.Model{}
 		m.runNote = ""
 		m.fallbackScreen = m.fallbackScreen.StartRunning()
-		return m, startFallbackRunCmd(m.runner, m.runSelection, m.runGen)
+		return m, startFallbackRunCmd(m.runner, m.runSelection, m.runProfile, m.runGen)
 
 	case fallback.DeclinedMsg:
 		if !m.fallbackScreen.Active() || m.fallbackScreen.Phase() != fallback.PhasePrompt {
@@ -413,6 +475,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// The environment picker's settings-module text input can
+		// legitimately contain any letter, including every single-letter
+		// global keybinding below (q/r/c/f/?) -- a dotted
+		// DJANGO_SETTINGS_MODULE path like "config.settings_qa" collides
+		// with all four. While the picker's input is focused, every key
+		// except ctrl+c (kept as an always-available interrupt) is routed
+		// straight to it, bypassing the global switch entirely -- mirrors
+		// verbose.Model's own Searching()-gated routing intent, but
+		// applied at the root level since (unlike Back) Quit/RunSelected/
+		// Cancel/RerunFailed/Help are otherwise completely ungated here.
+		if msg.Type != tea.KeyCtrlC && m.screen == ScreenEnvironment && m.pickerScreen.Editing() {
+			var cmd tea.Cmd
+			m.pickerScreen, cmd = m.pickerScreen.Update(msg)
+			if p, ok := m.pickerScreen.ConfirmedProfile(); ok {
+				m.envProfile = p
+			}
+			return m, cmd
+		}
+
 		switch {
 		case key.Matches(msg, m.keys.Quit):
 			var cancelCmds []tea.Cmd
@@ -486,6 +567,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.tree, cmd = m.tree.Update(msg)
 				return m, cmd
 			}
+		case ScreenEnvironment:
+			var cmd tea.Cmd
+			m.pickerScreen, cmd = m.pickerScreen.Update(msg)
+			if p, ok := m.pickerScreen.ConfirmedProfile(); ok {
+				m.envProfile = p
+			}
+			return m, cmd
 		case ScreenRun:
 			var cmd tea.Cmd
 			m.runScreen, cmd = m.runScreen.Update(msg)
@@ -531,7 +619,7 @@ func (m Model) startRunFromSelection() (tea.Model, tea.Cmd) {
 	m.runGen++
 	m.runStartErr = nil
 	m.runNote = ""
-	return m, startRunCmd(m.runner, selection, m.runGen)
+	return m, startRunCmd(m.runner, selection, m.envProfile, m.runGen)
 }
 
 // openDetailFromRunScreen opens the verbose detail pane for the run
@@ -582,7 +670,7 @@ func (m Model) rerunFailed() (tea.Model, tea.Cmd) {
 	m.runNote = ""
 	m.runGen++
 	m.runStartErr = nil
-	return m, startRunCmd(m.runner, failed, m.runGen)
+	return m, startRunCmd(m.runner, failed, m.envProfile, m.runGen)
 }
 
 // cancelActiveRun marks the run screen's cancel-requested flag (so a
@@ -646,7 +734,7 @@ func (m Model) View() string {
 }
 
 func (m Model) tabBar() string {
-	screens := []Screen{ScreenDiscovery, ScreenRun, ScreenVerbose, ScreenHistory}
+	screens := []Screen{ScreenDiscovery, ScreenEnvironment, ScreenRun, ScreenVerbose, ScreenHistory}
 	labels := make([]string, 0, len(screens))
 	for _, s := range screens {
 		if s == m.screen {
@@ -662,6 +750,8 @@ func (m Model) screenBody() string {
 	switch m.screen {
 	case ScreenDiscovery:
 		return m.discoveryView()
+	case ScreenEnvironment:
+		return m.pickerScreen.View()
 	case ScreenRun:
 		return m.runView()
 	case ScreenVerbose:
