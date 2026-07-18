@@ -12,9 +12,9 @@ const stderrRingCapacity = 4 * 1024
 // it keeps only the most recent stderrRingCapacity bytes (oldest bytes are
 // discarded), matching the design's "last 4KB" requirement.
 type ringBuffer struct {
-	mu   sync.Mutex
-	buf  []byte
-	cap  int
+	mu  sync.Mutex
+	buf []byte
+	cap int
 }
 
 func newRingBuffer(capacity int) *ringBuffer {

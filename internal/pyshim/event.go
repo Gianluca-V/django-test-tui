@@ -26,12 +26,12 @@ type Outcome string
 // Outcome values, in ascending order of aggregation precedence (see
 // HighestPrecedenceOutcome): pass is lowest, error is highest.
 const (
-	OutcomePass               Outcome = "pass"
-	OutcomeExpectedFailure    Outcome = "expected_failure"
-	OutcomeSkip               Outcome = "skip"
-	OutcomeUnexpectedSuccess  Outcome = "unexpected_success"
-	OutcomeFail               Outcome = "fail"
-	OutcomeError              Outcome = "error"
+	OutcomePass              Outcome = "pass"
+	OutcomeExpectedFailure   Outcome = "expected_failure"
+	OutcomeSkip              Outcome = "skip"
+	OutcomeUnexpectedSuccess Outcome = "unexpected_success"
+	OutcomeFail              Outcome = "fail"
+	OutcomeError             Outcome = "error"
 )
 
 // Event is the decoded representation of a single NDJSON line: the
