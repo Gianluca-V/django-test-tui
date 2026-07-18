@@ -847,6 +847,107 @@ func TestModel_BackKey_ReturnsToRunScreenFromVerbose(t *testing.T) {
 	}
 }
 
+// verboseScreenWithSearchActive drives m (already running, one completed
+// test row) through "open detail" then "/" to start the verbose search
+// input, returning the resulting Model with verboseScreen.Searching() ==
+// true.
+func verboseScreenWithSearchActive(t *testing.T, m Model) Model {
+	t.Helper()
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "app1.tests"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests", Outcome: pyshim.OutcomePass},
+	}})
+	m = updated.(Model)
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.screen != ScreenVerbose {
+		t.Fatalf("precondition: screen = %v, want ScreenVerbose", m.screen)
+	}
+
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m = updated.(Model)
+	if !m.verboseScreen.Searching() {
+		t.Fatal("precondition: verboseScreen.Searching() = false after '/', want true")
+	}
+	return m
+}
+
+// TestModel_GlobalKeysDuringVerboseSearch_DoNotTriggerGlobalActions closes
+// the bug class the picker's Editing()-bypass fix already addressed for the
+// environment picker's settings-module input (see internal/ui/picker.go's
+// Editing() doc comment, and PR3's apply-progress "Issues Found" entry
+// which flagged this exact verbose-screen instance as a pre-existing,
+// out-of-scope bug): the verbose detail pane's search input can legitimately
+// contain any letter, including every root global single-letter keybinding
+// (q=Quit, r=RunSelected, c=Cancel, f=RerunFailed). While the search input
+// is focused, typing those letters must land in the search query, not
+// trigger the corresponding global action.
+func TestModel_GlobalKeysDuringVerboseSearch_DoNotTriggerGlobalActions(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	m = verboseScreenWithSearchActive(t, m)
+
+	for _, r := range "qrcf" {
+		updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = updated.(Model)
+		if cmd != nil {
+			if msg := cmd(); msg != nil {
+				if _, ok := msg.(tea.QuitMsg); ok {
+					t.Fatalf("Update(%q) while searching dispatched tea.Quit, want the key routed to the search input instead", string(r))
+				}
+			}
+		}
+	}
+
+	if !m.verboseScreen.Searching() {
+		t.Error("verboseScreen.Searching() = false after typing q/r/c/f, want still true (still searching, not quit/navigated away)")
+	}
+	if view := m.verboseScreen.View(); !strings.Contains(view, "qrcf") {
+		t.Errorf("verboseScreen.View() = %q, want it to contain the typed query %q", view, "qrcf")
+	}
+	if runner.startCount() != 1 {
+		t.Fatalf("runner.startCount() = %d, want 1 (only the original run -- 'r' must not have dispatched a second RunSelected)", runner.startCount())
+	}
+	if m.runScreen.State() == runscreen.StateCancelled {
+		t.Fatal("runScreen entered StateCancelled after typing 'c' while searching, want no cancel dispatched")
+	}
+}
+
+// TestModel_QuitKeyOutsideVerboseSearch_StillQuits is the guard case: when
+// the verbose pane is open but NOT searching, 'q' must still behave exactly
+// as before this fix (global Quit is not screen-gated by design).
+func TestModel_QuitKeyOutsideVerboseSearch_StillQuits(t *testing.T) {
+	handle := newFakeRunHandle()
+	runner := &fakeTestRunner{handle: handle}
+	m := runningModel(t, runner)
+	// Drive the run to a terminal state first -- otherwise Quit's own
+	// in-flight-run cancel dispatch (see model.go's Quit case) wraps
+	// tea.Quit in a tea.Batch, which is irrelevant to what this guard test
+	// is proving (that Quit still fires outside verbose search) and would
+	// only add unrelated noise to the assertion below.
+	m = runToTerminalWithMixedResults(t, m)
+
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.screen != ScreenVerbose {
+		t.Fatalf("precondition: screen = %v, want ScreenVerbose", m.screen)
+	}
+	if m.verboseScreen.Searching() {
+		t.Fatal("precondition: verboseScreen.Searching() = true, want false (never started a search)")
+	}
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	_ = updated.(Model)
+	if cmd == nil {
+		t.Fatal("Update('q') outside verbose search returned a nil cmd, want tea.Quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("Update('q') outside verbose search cmd() = %T, want tea.QuitMsg", cmd())
+	}
+}
+
 // runToTerminalWithMixedResults drives m through a run that reaches
 // StateCompleted with 1 pass and 1 fail, returning the updated Model.
 func runToTerminalWithMixedResults(t *testing.T, m Model) Model {

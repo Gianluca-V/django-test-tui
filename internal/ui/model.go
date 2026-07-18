@@ -494,6 +494,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		// The verbose detail pane's search input has the exact same
+		// collision risk as the picker's settings-module input above: a
+		// search query can legitimately contain any letter, including
+		// q/r/c/f. While the search input is focused, every key except
+		// ctrl+c is routed straight to it, bypassing the global switch
+		// entirely -- mirrors the guard above; see verbose.Model.Searching.
+		if msg.Type != tea.KeyCtrlC && m.screen == ScreenVerbose && m.verboseScreen.Searching() {
+			var cmd tea.Cmd
+			m.verboseScreen, cmd = m.verboseScreen.Update(msg)
+			return m, cmd
+		}
+
 		switch {
 		case key.Matches(msg, m.keys.Quit):
 			var cancelCmds []tea.Cmd
