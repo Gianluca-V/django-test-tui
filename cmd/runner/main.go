@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
 	"github.com/gianluca-v/django-test-tui/internal/ui"
@@ -123,7 +124,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd}, projectRunner{dir: cwd})
+	// Run history is best-effort: a store that fails to open (e.g. no
+	// resolvable user config directory, or it's unwritable) degrades to
+	// a nil persistence.Store rather than blocking the TUI from starting
+	// -- see ui.Model.WithStore's nil-is-a-no-op contract. store is
+	// declared as the interface type (not *persistence.SQLiteStore) so a
+	// failed Open leaves it as a true nil interface, not a non-nil
+	// interface wrapping a nil pointer.
+	var store persistence.Store
+	if configDir, err := os.UserConfigDir(); err != nil {
+		fmt.Fprintln(os.Stderr, "django-test-tui: warning: run history unavailable:", err)
+	} else if s, err := openHistoryStore(cwd, configDir); err != nil {
+		fmt.Fprintln(os.Stderr, "django-test-tui: warning: run history unavailable:", err)
+	} else {
+		store = s
+		defer s.Close()
+	}
+
+	model := ui.NewModel(projectDiscoverer{dir: cwd}, projectRunner{dir: cwd}).WithStore(store)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
