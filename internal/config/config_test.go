@@ -51,6 +51,42 @@ func TestParseProjectConfig_ValidPartialConfig(t *testing.T) {
 	}
 }
 
+func TestParseProjectConfig_ValidEnginePytestOverride(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-engine-pytest.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if cfg.Project.Engine != "pytest" {
+		t.Errorf("Project.Engine = %q, want %q", cfg.Project.Engine, "pytest")
+	}
+}
+
+// TestParseProjectConfig_ValidEngineDjangoOverride triangulates the other
+// allowed engine value, proving Validate isn't hardcoded to only accept
+// "pytest".
+func TestParseProjectConfig_ValidEngineDjangoOverride(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-engine-django.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if cfg.Project.Engine != "django" {
+		t.Errorf("Project.Engine = %q, want %q", cfg.Project.Engine, "django")
+	}
+}
+
+func TestParseProjectConfig_RejectsInvalidEngineValue(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-engine-value.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want validation error for project.engine: flask")
+	}
+	if !strings.Contains(err.Error(), "project.engine") {
+		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+	if !strings.Contains(err.Error(), "django") || !strings.Contains(err.Error(), "pytest") {
+		t.Errorf("error = %v, want it to name the allowed values", err)
+	}
+}
+
 func TestParseProjectConfig_EmptyContentUsesDefaults(t *testing.T) {
 	cfg, err := ParseProjectConfig([]byte(""))
 	if err != nil {
@@ -156,6 +192,24 @@ func TestMergePersonal_PersonalSettingsModuleOverridesBase(t *testing.T) {
 
 	if merged.Django.SettingsModule != "proj.settings.dev" {
 		t.Errorf("Django.SettingsModule = %q, want personal override %q", merged.Django.SettingsModule, "proj.settings.dev")
+	}
+}
+
+// TestMergePersonal_PersonalEngineOverridesBase covers project.engine's
+// merge behavior, mirroring the existing runner.yaml field patterns
+// (Project.Path/Django.SettingsModule/Interpreter.Path all merge the same
+// way).
+func TestMergePersonal_PersonalEngineOverridesBase(t *testing.T) {
+	base := ProjectConfig{}
+	base.Project.Engine = "django"
+
+	personal := ProjectConfig{}
+	personal.Project.Engine = "pytest"
+
+	merged := MergePersonal(base, personal)
+
+	if merged.Project.Engine != "pytest" {
+		t.Errorf("Project.Engine = %q, want personal override %q", merged.Project.Engine, "pytest")
 	}
 }
 

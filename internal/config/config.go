@@ -19,6 +19,11 @@ type ProjectConfig struct {
 		// Path overrides the Django project root that would otherwise be
 		// auto-detected (discovery.FindProjectRoot).
 		Path string `yaml:"path,omitempty"`
+
+		// Engine overrides engine auto-detection/coexistence-prompt with an
+		// explicit choice -- "django" or "pytest" (spec: engine-selection,
+		// "runner.yaml override skips prompt"). Empty means "auto-detect".
+		Engine string `yaml:"engine,omitempty"`
 	} `yaml:"project,omitempty"`
 
 	Django struct {
@@ -68,6 +73,9 @@ func (c ProjectConfig) Validate() error {
 	if c.Project.Path != "" && strings.TrimSpace(c.Project.Path) == "" {
 		return fmt.Errorf("config: project.path must not be blank")
 	}
+	if c.Project.Engine != "" && c.Project.Engine != "django" && c.Project.Engine != "pytest" {
+		return fmt.Errorf("config: project.engine must be one of \"django\", \"pytest\", got %q", c.Project.Engine)
+	}
 	if c.Django.SettingsModule != "" && strings.ContainsAny(c.Django.SettingsModule, " \t\n\r") {
 		return fmt.Errorf("config: django.settings_module must be a dotted module path with no whitespace, got %q", c.Django.SettingsModule)
 	}
@@ -100,6 +108,9 @@ func MergePersonal(base, personal ProjectConfig) ProjectConfig {
 	merged := base
 	if personal.Project.Path != "" {
 		merged.Project.Path = personal.Project.Path
+	}
+	if personal.Project.Engine != "" {
+		merged.Project.Engine = personal.Project.Engine
 	}
 	if personal.Django.SettingsModule != "" {
 		merged.Django.SettingsModule = personal.Django.SettingsModule
