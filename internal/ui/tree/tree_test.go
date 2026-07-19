@@ -2,6 +2,7 @@ package tree
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -21,30 +22,27 @@ import (
 //	    app2.tests.BarTest.test_c  (method)
 func smallFixtureTree() discovery.Tree {
 	return discovery.Tree{
-		Modules: []discovery.ModuleNode{
+		Engine: discovery.EngineDjango,
+		Roots: []discovery.Node{
 			{
-				ID:   "app1.tests",
-				Path: "app1/tests.py",
-				Classes: []discovery.ClassNode{
+				ID: "app1.tests", Label: "app1/tests.py", Kind: discovery.KindModule,
+				Children: []discovery.Node{
 					{
-						ID:   "app1.tests.FooTest",
-						Name: "FooTest",
-						Methods: []discovery.MethodNode{
-							{ID: "app1.tests.FooTest.test_a", Name: "test_a"},
-							{ID: "app1.tests.FooTest.test_b", Name: "test_b"},
+						ID: "app1.tests.FooTest", Label: "FooTest", Kind: discovery.KindClass,
+						Children: []discovery.Node{
+							{ID: "app1.tests.FooTest.test_a", Label: "test_a", Kind: discovery.KindMethod},
+							{ID: "app1.tests.FooTest.test_b", Label: "test_b", Kind: discovery.KindMethod},
 						},
 					},
 				},
 			},
 			{
-				ID:   "app2.tests",
-				Path: "app2/tests.py",
-				Classes: []discovery.ClassNode{
+				ID: "app2.tests", Label: "app2/tests.py", Kind: discovery.KindModule,
+				Children: []discovery.Node{
 					{
-						ID:   "app2.tests.BarTest",
-						Name: "BarTest",
-						Methods: []discovery.MethodNode{
-							{ID: "app2.tests.BarTest.test_c", Name: "test_c"},
+						ID: "app2.tests.BarTest", Label: "BarTest", Kind: discovery.KindClass,
+						Children: []discovery.Node{
+							{ID: "app2.tests.BarTest.test_c", Label: "test_c", Kind: discovery.KindMethod},
 						},
 					},
 				},
@@ -57,20 +55,20 @@ func smallFixtureTree() discovery.Tree {
 // methodsPerClass method (test) nodes, using the same dotted id scheme
 // discovery.ParseScanJSON validates.
 func syntheticTree(modules, classesPerModule, methodsPerClass int) discovery.Tree {
-	t := discovery.Tree{}
+	t := discovery.Tree{Engine: discovery.EngineDjango}
 	for mi := 0; mi < modules; mi++ {
 		modID := fmt.Sprintf("app%d.tests", mi)
-		mod := discovery.ModuleNode{ID: modID, Path: fmt.Sprintf("app%d/tests.py", mi)}
+		mod := discovery.Node{ID: modID, Label: fmt.Sprintf("app%d/tests.py", mi), Kind: discovery.KindModule}
 		for ci := 0; ci < classesPerModule; ci++ {
 			clsID := fmt.Sprintf("%s.Class%d", modID, ci)
-			cls := discovery.ClassNode{ID: clsID, Name: fmt.Sprintf("Class%d", ci)}
+			cls := discovery.Node{ID: clsID, Label: fmt.Sprintf("Class%d", ci), Kind: discovery.KindClass}
 			for mti := 0; mti < methodsPerClass; mti++ {
 				methID := fmt.Sprintf("%s.test_%d", clsID, mti)
-				cls.Methods = append(cls.Methods, discovery.MethodNode{ID: methID, Name: fmt.Sprintf("test_%d", mti)})
+				cls.Children = append(cls.Children, discovery.Node{ID: methID, Label: fmt.Sprintf("test_%d", mti), Kind: discovery.KindMethod})
 			}
-			mod.Classes = append(mod.Classes, cls)
+			mod.Children = append(mod.Children, cls)
 		}
-		t.Modules = append(t.Modules, mod)
+		t.Roots = append(t.Roots, mod)
 	}
 	return t
 }
@@ -455,4 +453,95 @@ func rowsByID(rows []Row) map[string]Row {
 		out[r.ID] = r
 	}
 	return out
+}
+
+// pytestFixtureTree mixes a bare module-level function with a nested
+// class (arbitrary depth beyond django's fixed module->class->method) --
+// the shape ui/tree's generalized walker must render correctly (see
+// design: "Tree model generalization", task 3.5):
+//
+//	test_mod.py                              (module)
+//	  test_mod.py::test_bare                  (function, direct child of module)
+//	  test_mod.py::Outer                      (class)
+//	    test_mod.py::Outer::Inner             (nested class)
+//	      test_mod.py::Outer::Inner::test_deep (method, depth 3 under the module)
+func pytestFixtureTree() discovery.Tree {
+	return discovery.Tree{
+		Engine: discovery.EnginePytest,
+		Roots: []discovery.Node{
+			{
+				ID: "test_mod.py", Label: "test_mod.py", Kind: discovery.KindModule,
+				Children: []discovery.Node{
+					{ID: "test_mod.py::test_bare", Label: "test_bare", Kind: discovery.KindFunction},
+					{
+						ID: "test_mod.py::Outer", Label: "Outer", Kind: discovery.KindClass,
+						Children: []discovery.Node{
+							{
+								ID: "test_mod.py::Outer::Inner", Label: "Inner", Kind: discovery.KindClass,
+								Children: []discovery.Node{
+									{ID: "test_mod.py::Outer::Inner::test_deep", Label: "test_deep", Kind: discovery.KindMethod},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestNew_PytestArbitraryDepth_BareFunctionAndNestedClassRenderCorrectly(t *testing.T) {
+	m := New(pytestFixtureTree(), 10)
+
+	rows := m.VisibleRows()
+	wantIDs := []string{
+		"test_mod.py",
+		"test_mod.py::test_bare",
+		"test_mod.py::Outer",
+		"test_mod.py::Outer::Inner",
+		"test_mod.py::Outer::Inner::test_deep",
+	}
+	if len(rows) != len(wantIDs) {
+		t.Fatalf("VisibleRows() len = %d, want %d (rows=%+v)", len(rows), len(wantIDs), rows)
+	}
+	for i, id := range wantIDs {
+		if rows[i].ID != id {
+			t.Errorf("rows[%d].ID = %q, want %q", i, rows[i].ID, id)
+		}
+	}
+
+	byID := rowsByID(rows)
+	if byID["test_mod.py::test_bare"].Kind != KindFunction {
+		t.Errorf("test_bare Kind = %v, want KindFunction", byID["test_mod.py::test_bare"].Kind)
+	}
+	if byID["test_mod.py::test_bare"].Depth != 1 {
+		t.Errorf("test_bare Depth = %d, want 1 (direct module child)", byID["test_mod.py::test_bare"].Depth)
+	}
+	if byID["test_mod.py::Outer::Inner"].Kind != KindClass {
+		t.Errorf("Inner Kind = %v, want KindClass (nested class)", byID["test_mod.py::Outer::Inner"].Kind)
+	}
+	if byID["test_mod.py::Outer::Inner"].Depth != 2 {
+		t.Errorf("Inner Depth = %d, want 2 (module->Outer->Inner)", byID["test_mod.py::Outer::Inner"].Depth)
+	}
+	deep := byID["test_mod.py::Outer::Inner::test_deep"]
+	if deep.Kind != KindMethod {
+		t.Errorf("test_deep Kind = %v, want KindMethod", deep.Kind)
+	}
+	if deep.Depth != 3 {
+		t.Errorf("test_deep Depth = %d, want 3 (one level deeper than django's fixed depth ever reaches)", deep.Depth)
+	}
+	if deep.HasChildren {
+		t.Errorf("test_deep HasChildren = %v, want false (leaf)", deep.HasChildren)
+	}
+}
+
+func TestModel_View_RendersPytestFunctionAndNestedClassWithoutCrashing(t *testing.T) {
+	m := New(pytestFixtureTree(), 10)
+
+	out := m.View()
+	for _, want := range []string{"test_mod.py", "test_bare", "Outer", "Inner", "test_deep"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("View() output missing %q; output=%q", want, out)
+		}
+	}
 }

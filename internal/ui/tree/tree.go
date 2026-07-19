@@ -16,13 +16,20 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
 )
 
-// Kind identifies what a tree node represents.
-type Kind int
+// Kind identifies what a tree node represents. This is a type alias (not
+// a duplicate enum) for discovery.Kind -- ui/tree already imports
+// internal/discovery for discovery.Tree, so reusing its Kind here keeps
+// exactly one taxonomy definition in the codebase instead of two parallel
+// ones that could drift (see design: "Tree model generalization" --
+// "internal/ui/tree drops its own local Kind enum, reuses
+// discovery.Kind").
+type Kind = discovery.Kind
 
 const (
-	KindModule Kind = iota
-	KindClass
-	KindMethod
+	KindModule   = discovery.KindModule
+	KindClass    = discovery.KindClass
+	KindMethod   = discovery.KindMethod
+	KindFunction = discovery.KindFunction
 )
 
 // SelState is the tri-state selection state of a node: a parent node is
@@ -126,6 +133,14 @@ type Model struct {
 // New builds a Model from a discovery.Tree. height is the number of rows
 // the windowed view renders at once. All nodes start expanded and
 // unselected.
+//
+// The walk is a generic recursive descent over discovery.Node.Children --
+// arbitrary depth, not a fixed Module->Class->Method walk -- so it renders
+// both engines' trees unchanged: Django's fixed 3-level shape, and
+// pytest's arbitrary-depth shape (bare module-level functions, nested
+// classes to any depth) alike (see design: "Tree model generalization",
+// "ui/tree's rows are already a flattened []Node{ID,Depth,...} list ...
+// rendering is already depth-agnostic").
 func New(t discovery.Tree, height int) Model {
 	m := Model{
 		keys:   DefaultKeyMap(),
@@ -133,28 +148,23 @@ func New(t discovery.Tree, height int) Model {
 		height: height,
 	}
 
-	for _, mod := range t.Modules {
-		modNode := &node{id: mod.ID, label: mod.Path, kind: KindModule, depth: 0}
-		m.byID[modNode.id] = modNode
-
-		for _, cls := range mod.Classes {
-			clsNode := &node{id: cls.ID, label: cls.Name, kind: KindClass, depth: 1, parent: modNode}
-			m.byID[clsNode.id] = clsNode
-
-			for _, meth := range cls.Methods {
-				methNode := &node{id: meth.ID, label: meth.Name, kind: KindMethod, depth: 2, parent: clsNode}
-				m.byID[methNode.id] = methNode
-				clsNode.children = append(clsNode.children, methNode)
-			}
-
-			modNode.children = append(modNode.children, clsNode)
-		}
-
-		m.roots = append(m.roots, modNode)
+	for _, root := range t.Roots {
+		m.roots = append(m.roots, buildNode(root, nil, 0, m.byID))
 	}
 
 	m.rebuildFlat()
 	return m
+}
+
+// buildNode recursively converts one discovery.Node subtree into the
+// internal, parent-linked *node representation, at the given depth.
+func buildNode(dn discovery.Node, parent *node, depth int, byID map[string]*node) *node {
+	n := &node{id: dn.ID, label: dn.Label, kind: dn.Kind, depth: depth, parent: parent}
+	byID[n.id] = n
+	for _, c := range dn.Children {
+		n.children = append(n.children, buildNode(c, n, depth+1, byID))
+	}
+	return n
 }
 
 // Cursor returns the current cursor position as an index into the

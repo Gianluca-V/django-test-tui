@@ -227,17 +227,16 @@ func (f *fakeTestRunner) lastSelection() []string {
 
 func smallDiscoveredTree() discovery.Tree {
 	return discovery.Tree{
-		Modules: []discovery.ModuleNode{
+		Engine: discovery.EngineDjango,
+		Roots: []discovery.Node{
 			{
-				ID:   "app1.tests",
-				Path: "app1/tests.py",
-				Classes: []discovery.ClassNode{
+				ID: "app1.tests", Label: "app1/tests.py", Kind: discovery.KindModule,
+				Children: []discovery.Node{
 					{
-						ID:   "app1.tests.FooTest",
-						Name: "FooTest",
-						Methods: []discovery.MethodNode{
-							{ID: "app1.tests.FooTest.test_a", Name: "test_a"},
-							{ID: "app1.tests.FooTest.test_b", Name: "test_b"},
+						ID: "app1.tests.FooTest", Label: "FooTest", Kind: discovery.KindClass,
+						Children: []discovery.Node{
+							{ID: "app1.tests.FooTest.test_a", Label: "test_a", Kind: discovery.KindMethod},
+							{ID: "app1.tests.FooTest.test_b", Label: "test_b", Kind: discovery.KindMethod},
 						},
 					},
 				},
