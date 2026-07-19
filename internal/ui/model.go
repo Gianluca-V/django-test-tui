@@ -16,6 +16,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
 	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
+	"github.com/gianluca-v/django-test-tui/internal/ui/enginepicker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/history"
 	"github.com/gianluca-v/django-test-tui/internal/ui/picker"
@@ -51,6 +52,12 @@ const (
 	// the same way a modal confirmation would not be a regular navigable
 	// screen.
 	ScreenFallback
+	// ScreenEnginePicker is reached only via WithEngineChoices (a genuine
+	// manage.py+pytest-config coexistence, see internal/ui/enginepicker
+	// and spec: engine-selection) -- like ScreenFallback, it is a blocking
+	// modal shown BEFORE Discovery ever runs, deliberately NOT part of the
+	// tab-cycle order below or the tab bar.
+	ScreenEnginePicker
 )
 
 // next cycles forward: discovery -> environment -> run -> verbose ->
@@ -101,6 +108,8 @@ func (s Screen) label() string {
 		return "History"
 	case ScreenFallback:
 		return "Fallback"
+	case ScreenEnginePicker:
+		return "Engine"
 	default:
 		return "?"
 	}
@@ -214,6 +223,18 @@ type Model struct {
 	fallbackScreen fallback.Model
 	fallbackHandle FallbackHandle
 
+	// enginePickerScreen is the engine picker screen's sub-model (see
+	// internal/ui/enginepicker), active only when a genuine manage.py+
+	// pytest-config coexistence was detected (spec: engine-selection,
+	// "Coexistence prompt"). engineSelector receives the user's confirmed
+	// choice and applies it to the composition root's engine selection
+	// (see EngineSelector) -- a nil engineSelector (the default, until
+	// WithEngineChoices is called) means no coexistence was detected, so
+	// discovery runs immediately in Init, exactly as every pre-PR4
+	// single-engine project always has.
+	enginePickerScreen enginepicker.Model
+	engineSelector     EngineSelector
+
 	width, height int
 }
 
@@ -250,7 +271,14 @@ func NewModel(d Discoverer, r TestRunner) Model {
 		// resolver IS wired and Init() resolves, the real envDetectedMsg
 		// overwrites this seed.
 		pickerScreen: picker.New().SetDetected(nil, nil, nil),
-		clock:        time.Now,
+		// Seeded via enginepicker.New(nil) (a real, safely-resizable
+		// list.Model) rather than the Go zero value -- mirrors
+		// pickerScreen/historyScreen's own seeding above. WithEngineChoices
+		// overwrites this with the real choices when a coexistence is
+		// detected; otherwise a tea.WindowSizeMsg's SetSize call against
+		// this seed must never panic even though the picker is never shown.
+		enginePickerScreen: enginepicker.New(nil),
+		clock:              time.Now,
 	}
 }
 
@@ -278,6 +306,24 @@ func (m Model) WithEnvironment(resolver environment.Resolver) Model {
 	return m
 }
 
+// WithEngineChoices returns m configured to show the engine-picker screen
+// before discovery ever runs (spec: engine-selection, "Coexistence
+// prompt") -- an empty choices leaves m unchanged (the default: discovery
+// runs immediately in Init, no picker, matching every pre-PR4 single-
+// engine project exactly). selector receives the user's confirmed pick.
+// cmd/runner calls this only when engine.Detect reports a genuine
+// manage.py+pytest-config coexistence with no runner.yaml project.engine
+// override.
+func (m Model) WithEngineChoices(choices []string, selector EngineSelector) Model {
+	if len(choices) == 0 {
+		return m
+	}
+	m.enginePickerScreen = enginepicker.New(choices)
+	m.engineSelector = selector
+	m.screen = ScreenEnginePicker
+	return m
+}
+
 // withClock is test-only (unexported): overrides the wall clock used to
 // stamp a persisted run's started_at/duration, so tests can inject a
 // fixed/stepped fake instead of depending on real time.Now.
@@ -302,7 +348,11 @@ func (m Model) now() time.Time {
 // history loading does real SQLite I/O.
 func (m Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
-	if m.discoverer != nil {
+	// The engine-picker screen (WithEngineChoices) must resolve before
+	// Discovery ever runs -- see spec: engine-selection, "Coexistence
+	// prompt". discoverCmd fires once the pick lands, via the
+	// engineSelectedMsg handler in Update.
+	if m.discoverer != nil && m.screen != ScreenEnginePicker {
 		cmds = append(cmds, discoverCmd(m.discoverer))
 	}
 	if m.store != nil {
@@ -326,6 +376,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.verboseScreen = m.verboseScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		m.historyScreen = m.historyScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		m.pickerScreen = m.pickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
+		m.enginePickerScreen = m.enginePickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		return m, nil
 
 	case treeDiscoveredMsg:
@@ -409,6 +460,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case envDetectedMsg:
 		m.pickerScreen = m.pickerScreen.SetDetected(msg.interpreters, msg.settingsCandidates, msg.err)
 		return m, nil
+
+	// engineSelectedMsg is produced by selectEngineCmd once the user's
+	// engine-picker confirmation has been applied to the composition
+	// root's engine selection (see EngineSelector). A nil err means
+	// Discovery may now proceed -- dispatched here rather than inline in
+	// the picker confirmation branch below, mirroring
+	// fallbackStartedMsg's own "apply, then chain the next Cmd" pattern.
+	// A non-nil err (defensive -- the picker only ever offers names the
+	// composition root itself produced) surfaces exactly like any other
+	// discovery failure, via the existing discoveryError state.
+	case engineSelectedMsg:
+		if msg.err != nil {
+			m.discoveryState = discoveryError
+			m.discoveryErr = msg.err
+			return m, nil
+		}
+		return m, discoverCmd(m.discoverer)
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -536,10 +604,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Help):
 			m.help.ShowAll = !m.help.ShowAll
 			return m, nil
-		case m.screen != ScreenFallback && key.Matches(msg, m.keys.NextScreen):
+		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && key.Matches(msg, m.keys.NextScreen):
 			m.screen = m.screen.next()
 			return m, nil
-		case m.screen != ScreenFallback && key.Matches(msg, m.keys.PrevScreen):
+		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && key.Matches(msg, m.keys.PrevScreen):
 			m.screen = m.screen.prev()
 			return m, nil
 		case key.Matches(msg, m.keys.RunSelected):
@@ -573,6 +641,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		switch m.screen {
+		case ScreenEnginePicker:
+			var cmd tea.Cmd
+			m.enginePickerScreen, cmd = m.enginePickerScreen.Update(msg)
+			if choice, ok := m.enginePickerScreen.Confirmed(); ok {
+				return m.confirmEngineChoice(choice)
+			}
+			return m, cmd
 		case ScreenDiscovery:
 			if m.discoveryState == discoveryReady {
 				var cmd tea.Cmd
@@ -632,6 +707,21 @@ func (m Model) startRunFromSelection() (tea.Model, tea.Cmd) {
 	m.runStartErr = nil
 	m.runNote = ""
 	return m, startRunCmd(m.runner, selection, m.envProfile, m.runGen)
+}
+
+// confirmEngineChoice reacts to the engine picker confirming a choice
+// (spec: engine-selection, "Coexistence prompt"): it switches to the
+// Discovery screen immediately (the error path, if any, then renders
+// there via discoveryState -- see the engineSelectedMsg handler) and
+// dispatches selectEngineCmd to apply the pick before discovery runs. A
+// nil engineSelector (should never happen once WithEngineChoices has been
+// called with non-empty choices, but guarded defensively) is a no-op.
+func (m Model) confirmEngineChoice(choice string) (tea.Model, tea.Cmd) {
+	if m.engineSelector == nil {
+		return m, nil
+	}
+	m.screen = ScreenDiscovery
+	return m, selectEngineCmd(m.engineSelector, choice)
 }
 
 // openDetailFromRunScreen opens the verbose detail pane for the run
@@ -772,6 +862,8 @@ func (m Model) screenBody() string {
 		return m.historyScreen.View()
 	case ScreenFallback:
 		return m.fallbackScreen.View()
+	case ScreenEnginePicker:
+		return m.enginePickerScreen.View()
 	default:
 		return ""
 	}

@@ -6,11 +6,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/gianluca-v/django-test-tui/internal/config"
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
-	"github.com/gianluca-v/django-test-tui/internal/engine"
 	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
@@ -19,18 +20,24 @@ import (
 
 // projectDiscoverer implements ui.Discoverer against the real discovery
 // pipeline (project detection, interpreter resolution, AST scan), routed
-// through the selected engine.Engine rather than calling
-// discovery.FindProjectRoot/discovery.Scan directly -- this is the
-// composition root's engine seam (see design: "Technical Approach").
-// internal/ui depends only on the Discoverer interface, never on
-// internal/discovery's or internal/engine's concrete API.
+// through the selected engine.Engine (via holder, see engine.go's
+// engineHolder) rather than calling discovery.FindProjectRoot/
+// discovery.Scan directly -- this is the composition root's engine seam
+// (see design: "Technical Approach"). internal/ui depends only on the
+// Discoverer interface, never on internal/discovery's or internal/engine's
+// concrete API.
 type projectDiscoverer struct {
-	dir string
-	eng engine.Engine
+	dir    string
+	holder *engineHolder
 }
 
 func (p projectDiscoverer) Discover() (discovery.Tree, error) {
-	root, err := p.eng.FindRoot(p.dir)
+	eng, err := p.holder.get()
+	if err != nil {
+		return discovery.Tree{}, err
+	}
+
+	root, err := eng.FindRoot(p.dir)
 	if err != nil {
 		return discovery.Tree{}, err
 	}
@@ -45,7 +52,7 @@ func (p projectDiscoverer) Discover() (discovery.Tree, error) {
 		return discovery.Tree{}, err
 	}
 
-	return p.eng.Discover(discovery.Interpreter{Path: interp.Path, Args: interp.Args}, root)
+	return eng.Discover(discovery.Interpreter{Path: interp.Path, Args: interp.Args}, root)
 }
 
 // projectRunner implements ui.TestRunner against the real spawn pipeline
@@ -60,8 +67,8 @@ func (p projectDiscoverer) Discover() (discovery.Tree, error) {
 // (filesystem checks, no subprocess beyond the one being started) compared
 // to threading extra state through the tea.Msg cycle.
 type projectRunner struct {
-	dir string
-	eng engine.Engine
+	dir    string
+	holder *engineHolder
 }
 
 // StartFallback starts a degraded (no live progress) fallback re-run for
@@ -71,7 +78,12 @@ type projectRunner struct {
 // runs Django's default TextTestRunner and parses its plain text report
 // post-hoc via internal/runner/textparse.
 func (p projectRunner) StartFallback(selection []string, profile environment.Profile) (ui.FallbackHandle, error) {
-	root, err := p.eng.FindRoot(p.dir)
+	eng, err := p.holder.get()
+	if err != nil {
+		return nil, err
+	}
+
+	root, err := eng.FindRoot(p.dir)
 	if err != nil {
 		return nil, err
 	}
@@ -85,13 +97,18 @@ func (p projectRunner) StartFallback(selection []string, profile environment.Pro
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
 		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
-		Invocation:      p.eng.Invocation(),
+		Invocation:      eng.Invocation(),
 	}
 	return runner.SpawnFallback(context.Background(), interp.Path, root, cfg), nil
 }
 
 func (p projectRunner) Start(selection []string, profile environment.Profile) (ui.RunHandle, error) {
-	root, err := p.eng.FindRoot(p.dir)
+	eng, err := p.holder.get()
+	if err != nil {
+		return nil, err
+	}
+
+	root, err := eng.FindRoot(p.dir)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +118,7 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		return nil, err
 	}
 
-	extracted, err := p.eng.ExtractShim()
+	extracted, err := eng.ExtractShim()
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +128,7 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
 		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
-		Invocation:      p.eng.Invocation(),
+		Invocation:      eng.Invocation(),
 	}
 	r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
 	if err != nil {
@@ -155,19 +172,26 @@ func main() {
 		defer s.Close()
 	}
 
-	// PR1 hardcodes the Django engine at the composition root -- Detect's
-	// pytest/coexistence/runner.yaml-override branches, and the resulting
-	// "no project found" UI-level handling on a Detect failure, land in a
-	// later change (PR4). Wiring engine.Django{} directly here (rather
-	// than calling engine.Detect and exiting on error) preserves today's
-	// exact behavior: a missing manage.py surfaces as the existing "no
-	// project found" state inside the TUI (see
-	// projectDiscoverer.Discover's error path), not a pre-launch exit.
-	var eng engine.Engine = engine.Django{}
+	// runner.yaml's project.engine (if any) is loaded eagerly, before any
+	// engine detection -- an explicit override always wins and skips both
+	// auto-detect and the coexistence prompt (spec: engine-selection,
+	// "runner.yaml override skips prompt"). A parse/validation failure
+	// here blocks launch with an actionable error (spec: config-schema,
+	// "Invalid config blocks launch") -- LoadProjectConfig's own
+	// zero-value-on-missing-file contract keeps "No config present"
+	// working exactly as before.
+	projectCfg, err := config.LoadProjectConfig(filepath.Join(cwd, "runner.yaml"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
+		os.Exit(1)
+	}
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd, eng: eng}, projectRunner{dir: cwd, eng: eng}).
+	holder, engineChoices := resolveEngineSelection(cwd, projectCfg.Project.Engine)
+
+	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder}).
 		WithStore(store).
-		WithEnvironment(projectEnvironmentResolver{dir: cwd})
+		WithEnvironment(projectEnvironmentResolver{dir: cwd}).
+		WithEngineChoices(engineChoices, holder)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
