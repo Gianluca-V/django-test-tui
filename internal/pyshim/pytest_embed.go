@@ -19,12 +19,11 @@ import "embed"
 // ByteIdenticalToRunnershim in pytest_embed_test.go asserts they never
 // drift out of sync.
 //
-//go:generate go run py/gen/copy_shared.go
-//
 // The "all:" prefix is required for the same reason documented on shimFS
 // in embed.go: go:embed silently drops files/dirs starting with "_" or
 // ".", which would otherwise exclude __init__.py.
 //
+//go:generate go run py/gen/copy_shared.go
 //go:embed all:py/pytestplugin
 var pytestShimFS embed.FS
 
