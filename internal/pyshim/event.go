@@ -10,14 +10,17 @@ type EventType string
 
 // Event types emitted by the shim, per the versioned NDJSON protocol.
 const (
-	EventRunStart   EventType = "run_start"
-	EventSuiteBuilt EventType = "suite_built"
-	EventTestStart  EventType = "test_start"
-	EventStdout     EventType = "stdout"
-	EventStderr     EventType = "stderr"
-	EventSubtestEnd EventType = "subtest_end"
-	EventTestEnd    EventType = "test_end"
-	EventRunEnd     EventType = "run_end"
+	EventRunStart      EventType = "run_start"
+	EventSuiteBuilt    EventType = "suite_built"
+	EventTestStart     EventType = "test_start"
+	EventStdout        EventType = "stdout"
+	EventStderr        EventType = "stderr"
+	EventSubtestEnd    EventType = "subtest_end"
+	EventTestEnd       EventType = "test_end"
+	EventRunEnd        EventType = "run_end"
+	EventCollectItem   EventType = "collect_item"
+	EventCollectError  EventType = "collect_error"
+	EventCollectFinish EventType = "collect_finish"
 )
 
 // Outcome enumerates the possible outcomes of a test or subtest.
@@ -46,7 +49,7 @@ type Event struct {
 	// suite_built
 	Total int `json:"total,omitempty"`
 
-	// test_start / stdout / stderr / test_end
+	// test_start / stdout / stderr / test_end / collect_item
 	ID string `json:"id,omitempty"`
 
 	// stdout / stderr (chunked, capped at 32KB per event)
@@ -55,6 +58,18 @@ type Event struct {
 	// subtest_end
 	ParentID  string `json:"parent_id,omitempty"`
 	SubtestID string `json:"subtest_id,omitempty"`
+
+	// collect_item: "method" or "function" (see py/pytestplugin/plugin.py's
+	// _item_kind) -- the leaf's own kind; internal/discovery/
+	// pytest_collect.go derives every ancestor Module/Class kind from the
+	// "::"-separated nodeid itself, so the wire only needs to disambiguate
+	// the terminal segment.
+	Kind string `json:"kind,omitempty"`
+
+	// collect_error: the id of the collection failure's synthesized/
+	// deduped node -- named "nodeid" on the wire (not "id") to mirror
+	// pytest_collectreport's own report.nodeid terminology.
+	NodeID string `json:"nodeid,omitempty"`
 
 	// test_end / subtest_end
 	Outcome    Outcome `json:"outcome,omitempty"`
