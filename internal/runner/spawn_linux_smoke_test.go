@@ -86,6 +86,42 @@ print(json.dumps({"v": 1, "event": "run_end", "ts": 0, "run_id": "smoke", "passe
 	}
 }
 
+// writeSmokeManagePyGrandchildSurvivesNaturalExit writes a manage.py whose
+// direct-child process exits naturally (no Cancel()) immediately after
+// emitting run_end, while a grandchild it spawned keeps running for 120s.
+// The grandchild is started via plain subprocess.Popen with no stdout
+// redirection, so it INHERITS the direct child's fd1 -- the same pipe
+// write-end the Go side reads from -- exercising hypothesis #1: a
+// grandchild-held copy of the pipe write-end can outlive the direct child
+// and keep the OS-level pipe from reaching EOF.
+func writeSmokeManagePyGrandchildSurvivesNaturalExit(t *testing.T, dir string) {
+	t.Helper()
+	const script = `import json, os, subprocess, sys
+
+def emit(event, **fields):
+    payload = {"v": 1, "event": event, "ts": 0, "run_id": "smoke"}
+    payload.update(fields)
+    print(json.dumps(payload), flush=True)
+
+def main():
+    emit("run_start")
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grandchild.pid")
+    with open(marker, "w") as f:
+        f.write(str(child.pid))
+    emit("run_end", passed=1)
+    # Direct child returns/exits naturally here -- the grandchild above is
+    # left running, still holding its inherited copy of the stdout pipe
+    # write-end open.
+
+if __name__ == "__main__":
+    main()
+`
+	if err := os.WriteFile(filepath.Join(dir, "manage.py"), []byte(script), 0o644); err != nil {
+		t.Fatalf("write smoke manage.py: %v", err)
+	}
+}
+
 func smokeConfig(t *testing.T) Config {
 	t.Helper()
 	extracted, err := pyshim.Extract()
@@ -210,5 +246,86 @@ func TestLinuxSpawnSmoke_NaturalExitDeliversEOF(t *testing.T) {
 	case <-r.Done():
 	case <-time.After(15 * time.Second):
 		t.Fatalf("timed out waiting for Done() after natural process exit -- reader never observed EOF")
+	}
+}
+
+// TestLinuxSpawnSmoke_GrandchildSurvivesNaturalExit_StillDeliversDone is the
+// real-OS empirical test for hypothesis #1 (see design: "EOF completion
+// authority"): a grandchild inherits the direct child's stdout write-end fd
+// (default subprocess.Popen behavior, no redirection) and keeps it open
+// after the direct child exits naturally (no Cancel()). Neither existing
+// smoke test covers this combination --
+// TestLinuxSpawnSmoke_CancelKillsEntireTree_NoOrphans only exercises a
+// surviving grandchild under Cancel() (which SIGKILLs the whole group
+// anyway), and TestLinuxSpawnSmoke_NaturalExitDeliversEOF has no subprocess
+// children at all. If the grandchild's held copy of the pipe write-end
+// blocks the OS-level pipe from ever reaching EOF, Done() will not resolve
+// within the bounded assertion window below even though run_end already
+// arrived -- proving (or disproving) hypothesis #1 against a real Linux
+// kernel.
+func TestLinuxSpawnSmoke_GrandchildSurvivesNaturalExit_StillDeliversDone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real OS spawn smoke test in -short mode")
+	}
+	pythonExe := findSmokeTestPython(t)
+	dir := t.TempDir()
+	writeSmokeManagePyGrandchildSurvivesNaturalExit(t, dir)
+	cfg := smokeConfig(t)
+
+	r, err := Spawn(context.Background(), pythonExe, dir, cfg)
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+
+	markerPath := filepath.Join(dir, "grandchild.pid")
+	var grandchildPID int
+	t.Cleanup(func() {
+		if grandchildPID == 0 {
+			data, err := os.ReadFile(markerPath)
+			if err != nil {
+				return
+			}
+			pid, perr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if perr != nil {
+				return
+			}
+			grandchildPID = pid
+		}
+		// Best-effort: the direct child never Cancel()s (no process-group
+		// kill happens on the natural-exit path), so the grandchild must be
+		// reaped explicitly or it leaks past this test's lifetime.
+		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
+	})
+
+	sawRunEnd := false
+	for ev := range r.Events() {
+		if ev.Event == pyshim.EventRunEnd {
+			sawRunEnd = true
+			break
+		}
+	}
+	if !sawRunEnd {
+		t.Fatalf("never observed run_end from the real spawned process")
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		data, err := os.ReadFile(markerPath)
+		if err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(data))); perr == nil {
+				grandchildPID = pid
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for grandchild.pid marker file")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	select {
+	case <-r.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Done() after natural direct-child exit with a surviving grandchild holding the stdout pipe write-end open (hypothesis #1)")
 	}
 }
