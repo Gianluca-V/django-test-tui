@@ -88,10 +88,10 @@ func SpawnFallback(ctx context.Context, pythonExe, dir string, cfg Config) *Fall
 
 		var combined bytes.Buffer
 		cmd.Stdout = &combined
-		cmd.Stderr = &combined // Django's default TextTestRunner reports to stderr
+		cmd.Stderr = &combined // Django's default TextTestRunner reports to stderr; pytest's own reporter writes to stdout
 		_ = cmd.Run()          // non-zero exit is expected on a failing suite (or a Cancel()-driven kill); ignore it
 
-		r.result, r.err = textparse.Parse(&combined)
+		r.result, r.err = cfg.ParseFallback(&combined)
 	}()
 
 	return r

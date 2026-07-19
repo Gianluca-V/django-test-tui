@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"io"
 	"strings"
 
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
+	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
 )
 
 // PytestInvocation implements runner.Invocation for pytest (see design:
@@ -65,16 +67,23 @@ func (p PytestInvocation) Args(c runner.Config) []string {
 }
 
 // FallbackArgs builds the degraded fallback re-run invocation for
-// pytest-textparse (see spec: "Capability: pytest-textparse"). The full
-// Summary/FailureDetail parsing of this output is PR2b scope (task 2b.7);
-// this method only wires the invocation shape the design specifies
-// ("pytest -rA --tb=short") so PytestInvocation fully satisfies
-// runner.Invocation in this slice.
+// pytest-textparse (see spec: "Capability: pytest-textparse"): "pytest -rA
+// --tb=short" -- "-rA" reports every outcome (not just failures) in the
+// "short test summary info" section, which is what ParseFallback consumes.
 func (p PytestInvocation) FallbackArgs(c runner.Config) []string {
 	args := make([]string, 0, len(c.InterpreterArgs)+3+len(c.Selection))
 	args = append(args, c.InterpreterArgs...)
 	args = append(args, "-m", "pytest", "-rA", "--tb=short")
 	return append(args, c.Selection...)
+}
+
+// ParseFallback parses pytest's "-rA --tb=short" text output (see
+// FallbackArgs) via textparse.ParsePytest, so the fallback UI
+// (internal/ui/fallback) consumes pytest's degraded re-run through the
+// same Summary/FailureDetail DTOs Django's own fallback path uses (see
+// spec: "Capability: pytest-textparse").
+func (p PytestInvocation) ParseFallback(r io.Reader) (textparse.Summary, error) {
+	return textparse.ParsePytest(r)
 }
 
 // Env builds the full child process environment: BaseEnv with PYTHONPATH

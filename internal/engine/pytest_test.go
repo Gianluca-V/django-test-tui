@@ -176,6 +176,25 @@ func TestPytestInvocation_FallbackArgs(t *testing.T) {
 	}
 }
 
+// TestPytestInvocation_ParseFallback_DelegatesToPytestTextparse proves the
+// engine seam wires PytestInvocation's ParseFallback to
+// textparse.ParsePytest (not Django's textparse.Parse) -- task 2b.7.
+func TestPytestInvocation_ParseFallback_DelegatesToPytestTextparse(t *testing.T) {
+	inv := PytestInvocation{}
+	const output = `.
+=========================== short test summary info ===========================
+PASSED test_mod.py::test_a
+1 passed in 0.01s
+`
+	got, err := inv.ParseFallback(strings.NewReader(output))
+	if err != nil {
+		t.Fatalf("ParseFallback() error = %v, want nil", err)
+	}
+	if got.Total != 1 || got.Passed != 1 {
+		t.Fatalf("ParseFallback() = %+v, want Total=1 Passed=1 (pytest short-summary parsing, not Django's)", got)
+	}
+}
+
 // TestPytestInvocation_SatisfiesRunnerInvocation is a compile-time-shaped
 // assertion that PytestInvocation implements runner.Invocation, so
 // engine.Pytest (or a future caller) can assign it directly.

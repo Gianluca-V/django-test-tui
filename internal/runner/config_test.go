@@ -1,10 +1,14 @@
 package runner
 
 import (
+	"errors"
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
 )
 
 func TestConfig_Args_FullSuite(t *testing.T) {
@@ -197,13 +201,16 @@ func TestConfig_Args_FallbackArgs_Env_NilInvocation_ByteIdenticalToDjangoBaselin
 }
 
 // fakeInvocation is a minimal runner.Invocation stub used to prove
-// Config.Args/FallbackArgs/Env delegate to a non-nil Invocation instead of
-// always running the built-in Django body.
+// Config.Args/FallbackArgs/Env/ParseFallback delegate to a non-nil
+// Invocation instead of always running the built-in Django body.
 type fakeInvocation struct{}
 
 func (fakeInvocation) Args(Config) []string         { return []string{"fake-args"} }
 func (fakeInvocation) FallbackArgs(Config) []string { return []string{"fake-fallback-args"} }
 func (fakeInvocation) Env(Config) []string          { return []string{"FAKE=1"} }
+func (fakeInvocation) ParseFallback(r io.Reader) (textparse.Summary, error) {
+	return textparse.Summary{Total: 42}, nil
+}
 
 func TestConfig_Args_DelegatesToNonNilInvocation(t *testing.T) {
 	cfg := Config{Invocation: fakeInvocation{}}
@@ -246,5 +253,49 @@ func TestConfig_Env_PassesThroughDjangoSettingsModuleUnchanged(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("Env() = %v, want it to pass through DJANGO_SETTINGS_MODULE unchanged", got)
+	}
+}
+
+// TestConfig_ParseFallback_NilInvocation_DelegatesToDjangoTextparse covers
+// the ParseFallback seam's zero-behavior default (task 2b.7, see design:
+// "pytest-native fallback textparse"): a nil Invocation must parse via
+// textparse.Parse (Django's own TextTestRunner format), unchanged from
+// SpawnFallback's pre-seam behavior of calling textparse.Parse directly.
+func TestConfig_ParseFallback_NilInvocation_DelegatesToDjangoTextparse(t *testing.T) {
+	cfg := Config{}
+	const djangoOutput = "Ran 1 tests in 0.001s\n\nOK\n"
+
+	got, err := cfg.ParseFallback(strings.NewReader(djangoOutput))
+	if err != nil {
+		t.Fatalf("ParseFallback() error = %v, want nil", err)
+	}
+	want, wantErr := textparse.Parse(strings.NewReader(djangoOutput))
+	if wantErr != nil {
+		t.Fatalf("textparse.Parse() (reference) error = %v, want nil", wantErr)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ParseFallback() = %+v, want byte-identical Django body %+v", got, want)
+	}
+}
+
+// TestConfig_ParseFallback_NilInvocation_SurfacesErrSummaryNotFound proves
+// the nil-Invocation default still surfaces textparse.ErrSummaryNotFound
+// unchanged, e.g. output that never produced a recognizable report.
+func TestConfig_ParseFallback_NilInvocation_SurfacesErrSummaryNotFound(t *testing.T) {
+	cfg := Config{}
+	_, err := cfg.ParseFallback(strings.NewReader("not a recognizable report"))
+	if !errors.Is(err, textparse.ErrSummaryNotFound) {
+		t.Fatalf("ParseFallback() error = %v, want textparse.ErrSummaryNotFound", err)
+	}
+}
+
+func TestConfig_ParseFallback_DelegatesToNonNilInvocation(t *testing.T) {
+	cfg := Config{Invocation: fakeInvocation{}}
+	got, err := cfg.ParseFallback(strings.NewReader("irrelevant"))
+	if err != nil {
+		t.Fatalf("ParseFallback() error = %v, want nil", err)
+	}
+	if got.Total != 42 {
+		t.Fatalf("ParseFallback() = %+v, want the fake Invocation's Summary{Total: 42}", got)
 	}
 }

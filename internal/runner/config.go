@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"io"
 	"strings"
 
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
 )
 
 // Invocation is a pluggable argv/env-building strategy for
@@ -31,6 +33,13 @@ type Invocation interface {
 
 	// Env builds the full child process environment for c.
 	Env(c Config) []string
+
+	// ParseFallback parses r -- the fallback re-run's captured
+	// stdout+stderr (see SpawnFallback) -- into a Summary shaped
+	// identically regardless of engine, so the fallback UI
+	// (internal/ui/fallback) consumes either engine's degraded re-run
+	// unchanged (see spec: "Capability: pytest-textparse").
+	ParseFallback(r io.Reader) (textparse.Summary, error)
 }
 
 // Config describes one test run to spawn: which interpreter to launch (the
@@ -116,6 +125,18 @@ func (c Config) FallbackArgs() []string {
 		return c.Invocation.FallbackArgs(c)
 	}
 	return djangoFallbackArgs(c)
+}
+
+// ParseFallback parses r into a Summary. With a nil Invocation (the Django
+// default): delegates to textparse.Parse (Django's TextTestRunner text
+// format) -- byte-identical to what SpawnFallback called directly before
+// this seam existed. With a non-nil Invocation, ParseFallback delegates to
+// it instead.
+func (c Config) ParseFallback(r io.Reader) (textparse.Summary, error) {
+	if c.Invocation != nil {
+		return c.Invocation.ParseFallback(r)
+	}
+	return textparse.Parse(r)
 }
 
 // djangoArgs is the built-in Django body for Config.Args -- see Args's doc
