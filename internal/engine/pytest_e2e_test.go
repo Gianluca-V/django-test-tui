@@ -63,6 +63,101 @@ func TestPytestE2E_RealShimAgainstRealPytest(t *testing.T) {
 	t.Run("NodeIDReconciliation_CollectOnlyMatchesRunPass", func(t *testing.T) {
 		testNodeIDReconciliationCollectOnlyMatchesRunPass(t, venvPython)
 	})
+	t.Run("AutoDetectDiscoverRunFullPipeline", func(t *testing.T) {
+		testAutoDetectDiscoverRunFullPipeline(t, venvPython)
+	})
+}
+
+// --- Scenario: PR4's own full-pipeline proof (task 4.5) ---
+//
+// Unlike every other subtest above (which constructs Pytest{} directly,
+// the PR3 scope boundary), this one starts from Detect(dir) itself -- the
+// SAME entry point cmd/runner's composition root uses via
+// resolveEngineSelection -- proving the whole chain end-to-end against a
+// REAL pytest project with no manage.py: auto-detect selects the pytest
+// engine with no coexistence, FindRoot/Discover produce a real structured
+// tree via a real `--collect-only` subprocess, and a real run pass through
+// Invocation()+runner.Spawn produces live pass/fail/skip results -- not a
+// single step hand-waved or faked.
+
+const fixtureFullPipelinePy = `import pytest
+
+
+def test_bare_pass():
+    assert True
+
+
+def test_bare_fail():
+    assert False
+
+
+class TestGroup:
+    def test_method_skip(self):
+        pytest.skip("not today")
+`
+
+func testAutoDetectDiscoverRunFullPipeline(t *testing.T, venvPython string) {
+	projectDir := t.TempDir()
+	// pytest.ini is itself the real pytest config signal (see
+	// HasRealPytestSignal) -- deliberately no manage.py in this dir, so
+	// Detect must auto-select pytest with zero coexistence/ambiguity.
+	writeFile(t, projectDir, "pytest.ini", "[pytest]\n")
+	writeFile(t, projectDir, "test_pipeline.py", fixtureFullPipelinePy)
+
+	result, err := Detect(projectDir)
+	if err != nil {
+		t.Fatalf("Detect() error = %v, want nil for a real pytest-only project", err)
+	}
+	if result.Coexistence {
+		t.Fatal("Detect().Coexistence = true, want false -- no manage.py in this project")
+	}
+	if result.Engine == nil || result.Engine.Name() != "pytest" {
+		t.Fatalf("Detect().Engine = %+v, want the pytest engine", result.Engine)
+	}
+	eng := result.Engine
+
+	root, err := eng.FindRoot(projectDir)
+	if err != nil {
+		t.Fatalf("eng.FindRoot() error = %v", err)
+	}
+
+	tree, err := eng.Discover(discovery.Interpreter{Path: venvPython}, root)
+	if err != nil {
+		t.Fatalf("eng.Discover() error = %v", err)
+	}
+	wantStatic := []string{
+		"test_pipeline.py::test_bare_pass",
+		"test_pipeline.py::test_bare_fail",
+		"test_pipeline.py::TestGroup::test_method_skip",
+	}
+	staticIDs := tree.NodeIDSet()
+	for _, id := range wantStatic {
+		if _, ok := staticIDs[id]; !ok {
+			t.Errorf("Discover() tree missing leaf id %q; full set=%v", id, staticIDs)
+		}
+	}
+
+	events := runPytestE2E(t, venvPython, root, eng.Invocation().(PytestInvocation))
+	if len(events.testEnds) != 3 {
+		t.Fatalf("run pass produced %d test_end events, want 3; events=%+v", len(events.testEnds), events.testEnds)
+	}
+
+	outcomes := map[string]pyshim.Outcome{}
+	for _, ev := range events.testEnds {
+		outcomes[lastSegment(ev.ID)] = ev.Outcome
+	}
+	if outcomes["test_bare_pass"] != pyshim.OutcomePass {
+		t.Errorf("test_bare_pass outcome = %v, want pass", outcomes["test_bare_pass"])
+	}
+	if outcomes["test_bare_fail"] != pyshim.OutcomeFail {
+		t.Errorf("test_bare_fail outcome = %v, want fail", outcomes["test_bare_fail"])
+	}
+	if outcomes["test_method_skip"] != pyshim.OutcomeSkip {
+		t.Errorf("test_method_skip outcome = %v, want skip", outcomes["test_method_skip"])
+	}
+	if len(events.runEnds) != 1 {
+		t.Fatalf("run_end count = %d, want 1", len(events.runEnds))
+	}
 }
 
 // --- Scenario: node-id reconciliation invariant (task 3.6) ---
