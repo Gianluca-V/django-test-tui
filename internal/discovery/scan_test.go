@@ -36,38 +36,41 @@ func TestScan_RealPythonAgainstFixtureDjangoProject(t *testing.T) {
 		t.Fatalf("Scan() error = %v", err)
 	}
 
-	if len(tree.Modules) != 2 {
-		t.Fatalf("len(Modules) = %d, want 2 (migrations/ dir must be pruned); got %+v", len(tree.Modules), tree.Modules)
+	if tree.Engine != EngineDjango {
+		t.Errorf("Engine = %q, want %q", tree.Engine, EngineDjango)
+	}
+	if len(tree.Roots) != 2 {
+		t.Fatalf("len(Roots) = %d, want 2 (migrations/ dir must be pruned); got %+v", len(tree.Roots), tree.Roots)
 	}
 
-	var app1, app2 *ModuleNode
-	for i := range tree.Modules {
-		switch tree.Modules[i].ID {
+	var app1, app2 *Node
+	for i := range tree.Roots {
+		switch tree.Roots[i].ID {
 		case "app1.tests":
-			app1 = &tree.Modules[i]
+			app1 = &tree.Roots[i]
 		case "app2.tests.test_models":
-			app2 = &tree.Modules[i]
+			app2 = &tree.Roots[i]
 		}
 	}
 	if app1 == nil {
-		t.Fatalf("app1.tests module not found in %+v", tree.Modules)
+		t.Fatalf("app1.tests module not found in %+v", tree.Roots)
 	}
-	if len(app1.Classes) != 1 {
-		t.Fatalf("app1.tests len(Classes) = %d, want 1 (NotATestClass must be excluded)", len(app1.Classes))
+	if len(app1.Children) != 1 {
+		t.Fatalf("app1.tests len(Children) = %d, want 1 (NotATestClass must be excluded)", len(app1.Children))
 	}
-	cls := app1.Classes[0]
+	cls := app1.Children[0]
 	if cls.ID != "app1.tests.SimpleMathTest" {
 		t.Errorf("class id = %q, want %q", cls.ID, "app1.tests.SimpleMathTest")
 	}
-	if len(cls.Methods) != 2 {
-		t.Fatalf("len(Methods) = %d, want 2 (helper_not_a_test must be excluded); got %+v", len(cls.Methods), cls.Methods)
+	if len(cls.Children) != 2 {
+		t.Fatalf("len(Children) = %d, want 2 (helper_not_a_test must be excluded); got %+v", len(cls.Children), cls.Children)
 	}
 
 	if app2 == nil {
-		t.Fatalf("app2.tests.test_models module not found in %+v (unittest.TestCase via attribute base must resolve)", tree.Modules)
+		t.Fatalf("app2.tests.test_models module not found in %+v (unittest.TestCase via attribute base must resolve)", tree.Roots)
 	}
-	if app2.Classes[0].ID != "app2.tests.test_models.ModelBehaviorTest" {
-		t.Errorf("nested class id = %q", app2.Classes[0].ID)
+	if app2.Children[0].ID != "app2.tests.test_models.ModelBehaviorTest" {
+		t.Errorf("nested class id = %q", app2.Children[0].ID)
 	}
 }
 
