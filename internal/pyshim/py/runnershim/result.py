@@ -16,23 +16,13 @@ import time
 import traceback
 import unittest
 
-#: Outcome aggregation precedence, lowest to highest, per design:
-#: "error > fail > unexpected_success > skip > expected_failure > pass".
-_OUTCOME_PRECEDENCE = [
-    "pass",
-    "expected_failure",
-    "skip",
-    "unexpected_success",
-    "fail",
-    "error",
-]
-_PRECEDENCE_INDEX = {name: i for i, name in enumerate(_OUTCOME_PRECEDENCE)}
-
-
-def highest_precedence_outcome(outcomes):
-    """Return the single outcome with the highest aggregation precedence
-    among ``outcomes`` (a non-empty iterable of outcome strings)."""
-    return max(outcomes, key=lambda o: _PRECEDENCE_INDEX[o])
+# highest_precedence_outcome is re-exported here (not just imported for
+# internal use) because existing callers -- notably tests.test_result --
+# import it as `from runnershim.result import ... highest_precedence_outcome`.
+# The precedence table itself now lives in precedence.py, shared verbatim
+# with the pytest plugin's own 3-phase aggregation (see precedence.py's
+# docstring and design: "Capture reuse").
+from .precedence import highest_precedence_outcome
 
 
 class _NullCapture:
