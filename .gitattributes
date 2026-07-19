@@ -1,0 +1,5 @@
+# Embedded Python shim sources are executed by a real Linux interpreter at
+# runtime (via go:embed extraction) and in local pytester-based dev test
+# suites. Pin them to LF so a Windows-authored checkout never introduces
+# CRLF noise for code that must run correctly on Linux.
+internal/pyshim/py/**/*.py text eol=lf

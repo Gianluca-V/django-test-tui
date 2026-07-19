@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    name: fast (build, vet, short tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (short)
+        run: go test ./... -short
+
+  linux-smoke:
+    name: linux-smoke (OS smoke tests + real Django/pytest e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/*.py') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      # Non-short run: the OS smoke tests (spawn/cancel process-tree
+      # behavior) and the real Django/pytest e2e tests (each provisions its
+      # own scratch venv and pip-installs django/pytest/pytest-subtests/
+      # pytest-xdist at test-run time -- see internal/runner/django_e2e_test.go
+      # and internal/engine/pytest_e2e_test.go) are gated on testing.Short()
+      # and only execute when -short is omitted.
+      - name: "go test -race (non-short: OS smoke + real e2e)"
+        run: go test ./... -race -count=1 -timeout 600s
