@@ -59,6 +59,9 @@ class _Drain:
     def join(self, timeout=None):
         self._thread.join(timeout=timeout)
 
+    def is_alive(self):
+        return self._thread.is_alive()
+
     def add_marker(self, marker):
         event = threading.Event()
         with self._markers_lock:
@@ -178,10 +181,27 @@ class OutputCapture:
 
     def stop(self):
         """Quiesce, restore the original fd, and tear down the drain
-        thread. Safe to call once after start()."""
+        thread. Safe to call once after start().
+
+        Bounded by design: every step above this comment either completes
+        immediately or is itself timeout-bounded (quiesce()'s
+        event.wait(timeout), join(timeout=...)), so stop() as a whole
+        never blocks past roughly _DEFAULT_TIMEOUT. The final
+        os.close(self._pipe_r) is the one exception if not guarded: on at
+        least one platform, closing a pipe read-end fd from this thread
+        while the drain thread is STILL genuinely blocked inside its own
+        os.read() on that same fd (i.e. join() above timed out without the
+        thread actually exiting) can itself block indefinitely, waiting on
+        an internal per-fd lock the blocked read() call is holding --
+        silently turning a bounded stop() into an unbounded hang. Only
+        close pipe_r once the drain thread has actually exited; if it
+        hasn't, leave the fd for the OS to reclaim at process exit instead
+        of risking that hang.
+        """
         self.quiesce()
         os.dup2(self._saved_fd, self._target_fd)
         os.close(self._pipe_w)
         os.close(self._saved_fd)
         self._drain.join(timeout=_DEFAULT_TIMEOUT)
-        os.close(self._pipe_r)
+        if not self._drain.is_alive():
+            os.close(self._pipe_r)
