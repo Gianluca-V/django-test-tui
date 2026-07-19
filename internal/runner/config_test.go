@@ -152,6 +152,86 @@ func TestConfig_Env_NilExtracted_SkipsPYTHONPATHPatch(t *testing.T) {
 	}
 }
 
+// TestConfig_Args_FallbackArgs_Env_NilInvocation_ByteIdenticalToDjangoBaseline
+// is the MANDATORY zero-behavior regression guard for the runner.Invocation
+// seam (see design: "Argv generalization" -- nil Invocation MUST reproduce
+// today's Django argv/env body byte-for-byte). It captures the EXACT
+// pre-seam output of Args()/FallbackArgs()/Env() for a fixed Config with
+// InterpreterArgs, a Selection, and an existing PYTHONPATH entry (the
+// richest baseline already covered individually above) and re-asserts it
+// against the post-seam Config{Invocation: nil}, proving the refactor that
+// introduces Invocation delegation changes NOTHING about Django's existing
+// behavior. [JD-tagged: mandatory apply-time regression proof, see
+// sdd/pytest-engine/tasks Phase 1.1.]
+func TestConfig_Args_FallbackArgs_Env_NilInvocation_ByteIdenticalToDjangoBaseline(t *testing.T) {
+	cfg := Config{
+		Extracted:       &pyshim.Extracted{PackageName: "runnershim_deadbeef", Dir: "/tmp/shimdir"},
+		Selection:       []string{"app.tests.TestCase.test_method"},
+		InterpreterArgs: []string{"-3"},
+		BaseEnv:         []string{"PATH=/usr/bin", "PYTHONPATH=/existing/path"},
+		Invocation:      nil, // the seam's zero-behavior contract under test
+	}
+
+	wantArgs := []string{
+		"-3",
+		"manage.py", "test",
+		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0",
+		"app.tests.TestCase.test_method",
+	}
+	if got := cfg.Args(); !reflect.DeepEqual(got, wantArgs) {
+		t.Fatalf("Args() = %v, want byte-identical pre-seam Django body %v", got, wantArgs)
+	}
+
+	wantFallbackArgs := []string{"-3", "manage.py", "test", "app.tests.TestCase.test_method"}
+	if got := cfg.FallbackArgs(); !reflect.DeepEqual(got, wantFallbackArgs) {
+		t.Fatalf("FallbackArgs() = %v, want byte-identical pre-seam Django body %v", got, wantFallbackArgs)
+	}
+
+	wantEnv := []string{
+		"PATH=/usr/bin",
+		"PYTHONPATH=" + pyshim.BuildPYTHONPATH("/existing/path", "/tmp/shimdir"),
+	}
+	if got := cfg.Env(); !reflect.DeepEqual(got, wantEnv) {
+		t.Fatalf("Env() = %v, want byte-identical pre-seam Django body %v", got, wantEnv)
+	}
+}
+
+// fakeInvocation is a minimal runner.Invocation stub used to prove
+// Config.Args/FallbackArgs/Env delegate to a non-nil Invocation instead of
+// always running the built-in Django body.
+type fakeInvocation struct{}
+
+func (fakeInvocation) Args(Config) []string         { return []string{"fake-args"} }
+func (fakeInvocation) FallbackArgs(Config) []string { return []string{"fake-fallback-args"} }
+func (fakeInvocation) Env(Config) []string          { return []string{"FAKE=1"} }
+
+func TestConfig_Args_DelegatesToNonNilInvocation(t *testing.T) {
+	cfg := Config{Invocation: fakeInvocation{}}
+	got := cfg.Args()
+	want := []string{"fake-args"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Args() = %v, want %v (delegated to Invocation)", got, want)
+	}
+}
+
+func TestConfig_FallbackArgs_DelegatesToNonNilInvocation(t *testing.T) {
+	cfg := Config{Invocation: fakeInvocation{}}
+	got := cfg.FallbackArgs()
+	want := []string{"fake-fallback-args"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("FallbackArgs() = %v, want %v (delegated to Invocation)", got, want)
+	}
+}
+
+func TestConfig_Env_DelegatesToNonNilInvocation(t *testing.T) {
+	cfg := Config{Invocation: fakeInvocation{}}
+	got := cfg.Env()
+	want := []string{"FAKE=1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Env() = %v, want %v (delegated to Invocation)", got, want)
+	}
+}
+
 func TestConfig_Env_PassesThroughDjangoSettingsModuleUnchanged(t *testing.T) {
 	cfg := Config{
 		Extracted: &pyshim.Extracted{Dir: "/tmp/shimdir"},
