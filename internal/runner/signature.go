@@ -17,13 +17,22 @@ var signaturePatterns = []struct {
 }
 
 // MatchSignature matches stderr (a bounded raw-stderr snapshot, see
-// Run.StderrSnapshot) against the known failure signatures and returns the
-// first matching label, or "" if none match. An empty result is NOT an
-// error -- the caller must still route to the fallback confirmation prompt
-// (catch-all); a non-matching signature is never silently treated as a real
-// result.
+// Run.StderrSnapshot) against the known failure signatures -- Django's
+// (signaturePatterns) and pytest's (pytestSignaturePatterns, see
+// pytest_signature.go) -- and returns the first matching label, or "" if
+// none match. Both engines' patterns are checked unconditionally (Run has
+// no engine context of its own -- see design's engine seam), which is safe
+// since the two pattern sets match structurally distinct text. An empty
+// result is NOT an error -- the caller must still route to the fallback
+// confirmation prompt (catch-all); a non-matching signature is never
+// silently treated as a real result.
 func MatchSignature(stderr []byte) string {
 	for _, p := range signaturePatterns {
+		if p.re.Match(stderr) {
+			return p.label
+		}
+	}
+	for _, p := range pytestSignaturePatterns {
 		if p.re.Match(stderr) {
 			return p.label
 		}
