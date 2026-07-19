@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gianluca-v/django-test-tui/internal/discovery"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
 )
@@ -59,6 +60,97 @@ func TestPytestE2E_RealShimAgainstRealPytest(t *testing.T) {
 	t.Run("BrokenConftestPy_DegradesGracefullyViaGoSideFallback", func(t *testing.T) {
 		testBrokenConftestPyDegradesGracefullyViaGoSideFallback(t, venvPython)
 	})
+	t.Run("NodeIDReconciliation_CollectOnlyMatchesRunPass", func(t *testing.T) {
+		testNodeIDReconciliationCollectOnlyMatchesRunPass(t, venvPython)
+	})
+}
+
+// --- Scenario: node-id reconciliation invariant (task 3.6) ---
+//
+// A collect-only Discover() pass and a normal run pass are both invoked
+// against the SAME projectDir (pinned cwd/rootdir by construction -- see
+// engine.Pytest.Discover's doc comment), so their node ids must already
+// coincide by construction for this fixture; ReconcileRuntimeIDs is still
+// exercised explicitly (idempotent on a fully-reconciled set) to prove it
+// never drops a legitimately-known id even when there is no gap to fill.
+
+const fixtureReconciliationPy = `import pytest
+
+
+def test_bare():
+    assert True
+
+
+class TestGroup:
+    def test_method_a(self):
+        assert True
+
+    def test_method_b(self):
+        assert True
+
+
+@pytest.mark.parametrize("value", [1, 2])
+def test_parametrized(value):
+    assert value > 0
+`
+
+func testNodeIDReconciliationCollectOnlyMatchesRunPass(t *testing.T, venvPython string) {
+	projectDir := t.TempDir()
+	writeFile(t, projectDir, "test_reconcile.py", fixtureReconciliationPy)
+
+	tree, err := (Pytest{}).Discover(discovery.Interpreter{Path: venvPython}, projectDir)
+	if err != nil {
+		t.Fatalf("Pytest{}.Discover() error = %v", err)
+	}
+	if len(tree.Errors) != 0 {
+		t.Fatalf("Discover() Errors = %+v, want none for a well-formed fixture", tree.Errors)
+	}
+
+	staticIDs := tree.NodeIDSet()
+	wantStaticLeaves := []string{
+		"test_reconcile.py::test_bare",
+		"test_reconcile.py::TestGroup::test_method_a",
+		"test_reconcile.py::TestGroup::test_method_b",
+		"test_reconcile.py::test_parametrized[1]",
+		"test_reconcile.py::test_parametrized[2]",
+	}
+	for _, id := range wantStaticLeaves {
+		if _, ok := staticIDs[id]; !ok {
+			t.Errorf("collect-only Discover() tree missing leaf id %q; full set=%v", id, staticIDs)
+		}
+	}
+
+	events := runPytestE2E(t, venvPython, projectDir, PytestInvocation{})
+	var runtimeIDs []string
+	for _, ev := range events.testEnds {
+		runtimeIDs = append(runtimeIDs, ev.ID)
+	}
+	if len(runtimeIDs) != len(wantStaticLeaves) {
+		t.Fatalf("run pass produced %d test_end ids, want %d; ids=%v", len(runtimeIDs), len(wantStaticLeaves), runtimeIDs)
+	}
+
+	// Both passes were invoked against the identical projectDir (same
+	// cwd/rootdir resolution) -- the collect-only tree must already
+	// contain every runtime id with NO reconciliation gap.
+	for _, id := range runtimeIDs {
+		if _, ok := staticIDs[id]; !ok {
+			t.Errorf("runtime id %q from the run pass was never seen by the collect-only pass (reconciliation gap); static set=%v", id, staticIDs)
+		}
+	}
+
+	// ReconcileRuntimeIDs must still be safe to call unconditionally (the
+	// production caller doesn't know in advance whether a gap exists) --
+	// on a fully-reconciled set it must be a no-op that drops nothing.
+	reconciled := tree.ReconcileRuntimeIDs(runtimeIDs)
+	reconciledIDs := reconciled.NodeIDSet()
+	if len(reconciledIDs) != len(staticIDs) {
+		t.Fatalf("ReconcileRuntimeIDs() on an already-complete tree changed the node count: before=%d after=%d", len(staticIDs), len(reconciledIDs))
+	}
+	for id := range staticIDs {
+		if _, ok := reconciledIDs[id]; !ok {
+			t.Errorf("ReconcileRuntimeIDs() dropped pre-existing id %q", id)
+		}
+	}
 }
 
 // --- Scenario: mixed outcomes + subtests + parametrize [JD1] ---
