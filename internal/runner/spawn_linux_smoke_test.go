@@ -267,6 +267,12 @@ func TestLinuxSpawnSmoke_GrandchildSurvivesNaturalExit_StillDeliversDone(t *test
 	if testing.Short() {
 		t.Skip("skipping real OS spawn smoke test in -short mode")
 	}
+	// Override the production drain grace with a short, deterministic value:
+	// this exercises the completion watcher's force-close path explicitly and
+	// keeps Done() resolution fast once the direct child has exited. Run-end is
+	// consumed below before Done() is awaited, so a short grace cannot truncate
+	// the events this test relies on.
+	defer setLinuxDrainGraceForTest(20 * time.Millisecond)()
 	pythonExe := findSmokeTestPython(t)
 	dir := t.TempDir()
 	writeSmokeManagePyGrandchildSurvivesNaturalExit(t, dir)
