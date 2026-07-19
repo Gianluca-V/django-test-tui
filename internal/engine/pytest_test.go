@@ -22,6 +22,7 @@ func TestPytestInvocation_Args_RunPass(t *testing.T) {
 		"-p", "pytestshim_deadbeef.plugin",
 		"--capture=no",
 		"-p", "no:terminalreporter",
+		"--continue-on-collection-errors",
 		"-q",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -42,6 +43,7 @@ func TestPytestInvocation_Args_CollectOnlyPass(t *testing.T) {
 		"-p", "pytestshim_deadbeef.plugin",
 		"--capture=no",
 		"-p", "no:terminalreporter",
+		"--continue-on-collection-errors",
 		"--collect-only",
 		"-q",
 	}
@@ -64,6 +66,7 @@ func TestPytestInvocation_Args_WithSelectionAppendedLast(t *testing.T) {
 		"-p", "pytestshim_abc.plugin",
 		"--capture=no",
 		"-p", "no:terminalreporter",
+		"--continue-on-collection-errors",
 		"-q",
 		"tests/test_x.py::test_one", "tests/test_y.py",
 	}

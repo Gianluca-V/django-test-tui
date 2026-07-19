@@ -25,14 +25,25 @@ type PytestInvocation struct {
 //
 //	[<InterpreterArgs...>, "-m", "pytest", "-o", "addopts=",
 //	 "-p", "<pkg>.plugin", "--capture=no", "-p", "no:terminalreporter",
+//	 "--continue-on-collection-errors",
 //	 <"--collect-only" if CollectOnly>, "-q", <selection...>]
 //
 // "-o addopts=" resets ini addopts FIRST -- before any other shim flag is
 // appended -- so a project-supplied addopts (e.g. "-n auto", "--capture=fd")
 // can never re-enable capture or introduce an unrecognized/conflicting flag
 // (see design: "Plugin injection", the xdist -n auto UsageError rationale).
+//
+// "--continue-on-collection-errors" (added in PR2b, see design:
+// "pytest_collectreport(report)" / task 2b.3) is REQUIRED for graceful
+// degradation on a broken test module: without it, pytest aborts the
+// entire run the instant one CollectReport fails ("Interrupted: N errors
+// during collection"), silently discarding every OTHER already-collected
+// test's result -- confirmed empirically against real pytest 9.1.1. With
+// the flag, the broken module still produces its own synthesized error
+// (via pytest_collectreport, see plugin.py), but every sibling module's
+// tests still run and report normally.
 func (p PytestInvocation) Args(c runner.Config) []string {
-	extra := 8
+	extra := 9
 	if p.CollectOnly {
 		extra++
 	}
@@ -44,6 +55,7 @@ func (p PytestInvocation) Args(c runner.Config) []string {
 		"-p", pytestPluginArg(c),
 		"--capture=no",
 		"-p", "no:terminalreporter",
+		"--continue-on-collection-errors",
 	)
 	if p.CollectOnly {
 		args = append(args, "--collect-only")

@@ -69,6 +69,7 @@ def run_shim(pytester_fixture, *extra_args, collect_only=False):
         "-p", "pytestplugin.plugin",
         "--capture=no",
         "-p", "no:terminalreporter",
+        "--continue-on-collection-errors",
     ]
     if collect_only:
         args.append("--collect-only")

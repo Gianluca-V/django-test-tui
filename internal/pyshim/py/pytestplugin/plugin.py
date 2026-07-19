@@ -9,15 +9,18 @@ needed) -- so module-level state (``_state`` below) is safe: pytest spawns
 one fresh subprocess per invocation (collect-only or run), so this module
 is only ever imported once per process.
 
-Scope note (PR2a): this module implements outcome mapping, subtests, and
+Scope note (PR2b): this module implements outcome mapping, subtests,
 collectonly-gated ``suite_built``/``collect_item``/``collect_finish``
-emission. It deliberately does NOT implement ``pytest_collectreport``-driven
-collection-error synthesis (a broken test module's ``CollectReport`` ->
-synthesized error node, with cross-report dedup) -- that lands in PR2b
-alongside the real-pytest e2e tier it needs to be verified against (see
-design: "Migration / Rollout", slice 2b). A project with a broken test
-module will simply have that module's tests silently absent from this
-plugin's output in this slice; PR2b closes that gap.
+emission, AND ``pytest_collectreport``-driven collection-error synthesis (a
+broken TEST MODULE's failed ``CollectReport`` -> a synthesized
+``test_start``/``test_end{outcome:"error"}`` pair on a run pass, or a
+``collect_error`` event on a collect-only pass, deduped per nodeid -- see
+design: "pytest_collectreport(report)"). A broken ``conftest.py`` is a
+SEPARATE failure mode handled entirely Go-side (see
+``internal/runner/pytest_signature.go``): pytest raises
+``ConftestImportFailure`` and exits before this plugin's hooks -- including
+this one -- ever observe a single event, so there is nothing to synthesize
+here for that case.
 """
 import os
 import sys
@@ -179,19 +182,21 @@ class _RunState:
     setup/call/teardown (+ subtests) into a single test_end -- the
     pytest-side counterpart of runnershim.result.NDJSONResult."""
 
-    def __init__(self, emitter, stream, stdout_capture, stderr_capture):
+    def __init__(self, emitter, stream, stdout_capture, stderr_capture, collectonly=False):
         self.emitter = emitter
         self._stream = stream
         self.stdout_capture = stdout_capture
         self.stderr_capture = stderr_capture
+        self.collectonly = collectonly
         self._phase_outcomes = {}
         self._phase_durations = {}
         self._phase_tracebacks = {}
         self._subtest_outcomes = {}
+        self._collect_errors_seen = set()
         self._run_counts = {key: 0 for key in _RUN_END_KEY_BY_OUTCOME.values()}
 
     @classmethod
-    def start(cls):
+    def start(cls, collectonly):
         # Reserve a private descriptor for protocol writes before anything
         # else touches stdout -- mirrors runnershim.runner.NDJSONRunner's
         # run_tests() setup exactly (same fd-dup pattern, same
@@ -206,7 +211,7 @@ class _RunState:
         stdout_capture.start()
         stderr_capture.start()
 
-        return cls(emitter, stream, stdout_capture, stderr_capture)
+        return cls(emitter, stream, stdout_capture, stderr_capture, collectonly=collectonly)
 
     def _flush_and_advance(self, new_id):
         # [JD-2] parity with runnershim.result.NDJSONResult: flush Python-
@@ -281,6 +286,34 @@ class _RunState:
             fields["traceback"] = traceback_text
         self.emitter.emit("test_end", **fields)
 
+    def record_collect_error(self, nodeid, traceback_text, collectonly):
+        """Synthesize the NDJSON representation of one failed
+        ``CollectReport`` (a broken test module, or -- on non-root
+        directories only -- a broken ``conftest.py``, see module
+        docstring), deduped per nodeid so a cascading failure (e.g. a
+        broken package ``__init__.py`` failing every module nested under
+        it) never synthesizes more than one error per distinct id (see
+        design: "Dedup/scoping guard").
+
+        On a collect-only pass, emits a single ``collect_error`` event
+        instead -- no ``run_end`` invariant applies there (discovery has
+        no pass/fail tally of its own)."""
+        if nodeid in self._collect_errors_seen:
+            return
+        self._collect_errors_seen.add(nodeid)
+
+        fields = {}
+        if traceback_text:
+            fields["traceback"] = traceback_text
+
+        if collectonly:
+            self.emitter.emit("collect_error", nodeid=nodeid, **fields)
+            return
+
+        self.emitter.emit("test_start", id=nodeid)
+        self.emitter.emit("test_end", id=nodeid, outcome="error", **fields)
+        self._run_counts["errored"] += 1
+
     def emit_run_end(self):
         self.emitter.emit("run_end", **self._run_counts)
 
@@ -307,7 +340,7 @@ def pytest_configure(config):
             "this should never happen when invoked via engine.PytestInvocation"
             % (config.option.capture,)
         )
-    _state = _RunState.start()
+    _state = _RunState.start(config.option.collectonly)
     # run_start is emitted FIRST -- before collection/setup -- mirroring
     # runnershim.runner.NDJSONRunner.run_tests()'s ordering (see design:
     # "Plugin hooks").
@@ -330,6 +363,30 @@ def pytest_collection_modifyitems(session, config, items):
     if config.option.collectonly or _state is None:
         return
     _state.emitter.emit("suite_built", total=len(items))
+
+
+def _collect_error_id(report):
+    """Resolve the id a failed CollectReport is synthesized/deduped under
+    -- ``report.nodeid`` [JD2: NOT ``report.location``, which is a
+    TestReport-only concept and would be a mis-attribution risk here],
+    falling back to ``report.fspath`` on the rare collector-level report
+    where nodeid is empty."""
+    if report.nodeid:
+        return report.nodeid
+    fspath = getattr(report, "fspath", None)
+    return str(fspath) if fspath else "<unknown-collect-error>"
+
+
+def pytest_collectreport(report):
+    # A broken conftest.py at the ROOT never reaches this hook at all --
+    # pytest aborts via ConftestImportFailure before collection starts,
+    # with zero events emitted (see module docstring; handled entirely
+    # Go-side). A broken conftest.py in a NON-root directory, or a broken
+    # test module anywhere, DOES reach here as a normal failed
+    # CollectReport and is synthesized like any other collection error.
+    if _state is None or not report.failed:
+        return
+    _state.record_collect_error(_collect_error_id(report), _format_longrepr(report), _state.collectonly)
 
 
 def pytest_collection_finish(session):
