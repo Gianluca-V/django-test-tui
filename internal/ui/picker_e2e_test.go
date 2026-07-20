@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"reflect"
 	"testing"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/exp/teatest"
@@ -40,7 +39,7 @@ func TestPickerFlowE2E_DetectSelectConfirmThenRunPersistsEnvProfile(t *testing.T
 	// Discovery loads first (tab 1 starting point).
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Move to the Environment screen -- both detected interpreters must be
 	// listed (spec: "Multiple interpreters found... both are listed and
@@ -48,14 +47,14 @@ func TestPickerFlowE2E_DetectSelectConfirmThenRunPersistsEnvProfile(t *testing.T
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("venv")) && bytes.Contains(bts, []byte("system (python3)"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Select the second (non-default) interpreter.
 	tm.Send(tea.KeyMsg{Type: tea.KeyDown})
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("system (python3)")) && bytes.Contains(bts, []byte("DJANGO_SETTINGS_MODULE"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Type a settings module deliberately containing letters that collide
 	// with global single-letter keybindings (q/r/c/f) -- proving the real
@@ -67,13 +66,13 @@ func TestPickerFlowE2E_DetectSelectConfirmThenRunPersistsEnvProfile(t *testing.T
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("environment confirmed")) && bytes.Contains(bts, []byte("config.settings_qa"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Back to Discovery (one shift+tab: Environment -> Discovery).
 	tm.Send(tea.KeyMsg{Type: tea.KeyShiftTab})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Select everything and run -- the confirmed profile must reach
 	// TestRunner.Start.
@@ -81,7 +80,7 @@ func TestPickerFlowE2E_DetectSelectConfirmThenRunPersistsEnvProfile(t *testing.T
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("running"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	if got := runner.lastProfile(); got.SettingsModule != "config.settings_qa" || !reflect.DeepEqual(got.Interpreter, system) {
 		t.Fatalf("runner.lastProfile() = %+v, want {Interpreter: %+v, SettingsModule: %q}", got, system, "config.settings_qa")
@@ -96,10 +95,10 @@ func TestPickerFlowE2E_DetectSelectConfirmThenRunPersistsEnvProfile(t *testing.T
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 
 	saved := store.savedRuns()
 	if len(saved) != 1 {

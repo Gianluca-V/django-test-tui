@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"testing"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/exp/teatest"
@@ -80,7 +79,7 @@ func TestEnginePickerFlowE2E_CoexistenceThenPickPytest_DiscoveryUsesPytest(t *te
 	// while this screen is showing).
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("Both Django and pytest were detected"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Move down to "pytest" and confirm.
 	tm.Send(tea.KeyMsg{Type: tea.KeyDown})
@@ -92,7 +91,7 @@ func TestEnginePickerFlowE2E_CoexistenceThenPickPytest_DiscoveryUsesPytest(t *te
 	// SOME discovery happened.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("test_bare"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	if selector.selected != "pytest" {
 		t.Fatalf("selector.selected = %q, want %q", selector.selected, "pytest")
@@ -107,7 +106,7 @@ func TestEnginePickerFlowE2E_CoexistenceThenPickPytest_DiscoveryUsesPytest(t *te
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("running"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	if got := runner.lastSelection(); len(got) != 1 || got[0] != "test_sample.py::test_bare" {
 		t.Fatalf("runner.lastSelection() = %v, want the pytest node id [%q]", got, "test_sample.py::test_bare")
@@ -122,7 +121,7 @@ func TestEnginePickerFlowE2E_CoexistenceThenPickPytest_DiscoveryUsesPytest(t *te
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Open the just-completed pytest test's captured detail in the verbose
 	// screen.
@@ -130,10 +129,10 @@ func TestEnginePickerFlowE2E_CoexistenceThenPickPytest_DiscoveryUsesPytest(t *te
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("pytest ran"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 }
 
 // TestEnginePickerFlowE2E_NoCoexistence_DiscoveryRunsImmediately is the
@@ -147,8 +146,8 @@ func TestEnginePickerFlowE2E_NoCoexistence_DiscoveryRunsImmediately(t *testing.T
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 }

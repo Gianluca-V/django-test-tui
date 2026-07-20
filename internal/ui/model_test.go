@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/exp/teatest"
@@ -281,7 +280,7 @@ func TestModelInteractiveQuit(t *testing.T) {
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
 
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 }
 
 // TestModel_Init_DiscoversTreeOnSuccess proves the wiring described by the
@@ -461,7 +460,7 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	// the rendered tree view.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Move the tree cursor down once (onto the FooTest class row) before
 	// switching screens away.
@@ -473,12 +472,12 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	// NewModel) renders its empty-detection state.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("no Python interpreter found"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("no run yet"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	// The verbose screen placeholder string was replaced by a real
@@ -487,7 +486,7 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	// selected yet) is what actually appears here.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("no test selected"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	// No store is wired in this test (navigation only) -- the history
@@ -495,15 +494,15 @@ func TestModel_Navigation_StateRetainedAcrossScreenSwitches(t *testing.T) {
 	// empty-history state.
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("no runs yet"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyTab})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 
 	final := tm.FinalModel(t).(Model)
 	if final.tree.Cursor() != 1 {
@@ -728,7 +727,7 @@ func TestModel_LiveResultsFlow_SelectRunUpdateComplete(t *testing.T) {
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Select the whole app1.tests module, then trigger a run.
 	tm.Send(tea.KeyMsg{Type: tea.KeySpace})
@@ -736,7 +735,7 @@ func TestModel_LiveResultsFlow_SelectRunUpdateComplete(t *testing.T) {
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("running"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	handle.events <- pyshim.Event{Event: pyshim.EventSuiteBuilt, Total: 1}
 	handle.events <- pyshim.Event{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_a"}
@@ -744,17 +743,17 @@ func TestModel_LiveResultsFlow_SelectRunUpdateComplete(t *testing.T) {
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("[PASS] app1.tests.FooTest.test_a"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	handle.events <- pyshim.Event{Event: pyshim.EventRunEnd, Passed: 1}
 	handle.closeEvents()
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 }
 
 // runningModel drives readyModel through a full run start and returns the
@@ -1066,14 +1065,14 @@ func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("app1/tests.py"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeySpace})
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("running"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	handle.events <- pyshim.Event{Event: pyshim.EventSuiteBuilt, Total: 2}
 	handle.events <- pyshim.Event{Event: pyshim.EventTestStart, ID: "app1.tests.FooTest.test_a"}
@@ -1089,7 +1088,7 @@ func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Move the cursor down onto the failed row (test_b), then open its
 	// detail. Row 0 is the seeded placeholder for the selected module
@@ -1102,7 +1101,7 @@ func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("AssertionError: kaboom"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	// Back to the Run screen, then rerun-failed. The rerun needs its own
 	// fresh events channel -- the first run's handle already had its
@@ -1113,13 +1112,13 @@ func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
 	tm.Send(tea.KeyMsg{Type: tea.KeyEsc})
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
 
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("running"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	if got := runner.lastSelection(); len(got) != 1 || got[0] != "app1.tests.FooTest.test_b" {
 		t.Fatalf("runner.lastSelection() after rerun-failed = %v, want only the failed test", got)
@@ -1129,10 +1128,10 @@ func TestModel_VerboseAndRerunFailedFlow(t *testing.T) {
 	rerunHandle.closeEvents()
 	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
 		return bytes.Contains(bts, []byte("completed:"))
-	}, teatest.WithDuration(2*time.Second))
+	}, teatest.WithDuration(e2eWaitTimeout))
 
 	tm.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
-	tm.WaitFinished(t, teatest.WithFinalTimeout(2*time.Second))
+	tm.WaitFinished(t, teatest.WithFinalTimeout(e2eFinalTimeout))
 }
 
 // TestModel_FallbackSignal_TransitionsToFallbackScreen covers the wiring
