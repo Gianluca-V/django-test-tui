@@ -45,6 +45,22 @@ type FallbackHandle interface {
 	Cancel() error
 }
 
+// SetupReporter is optionally implemented by a RunHandle in addition to its
+// required methods: *orchestration.Run implements it once one or more
+// environment providers are configured for the active profile (PR5's
+// profile picker -- see internal/orchestration.SetupReporter). This is a
+// locally-declared structural mirror, not an import of
+// internal/orchestration -- Go interfaces are satisfied structurally across
+// packages, so internal/ui can check for this optional capability without
+// depending on internal/orchestration's concrete types (design: "UI depends
+// on interfaces, not concretes"). A RunHandle that does not implement it
+// (every existing fake, and the plain non-pipeline runner.Spawn path) simply
+// fails the type assertion -- SetupError is never called, and no run-screen
+// label is ever shown.
+type SetupReporter interface {
+	SetupError() error
+}
+
 // TestRunner starts a new test run for the given dotted-path selection (an
 // empty selection means "run everything", matching
 // internal/runner.Config.Selection's own contract) using profile (the

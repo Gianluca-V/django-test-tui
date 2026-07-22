@@ -20,6 +20,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/history"
 	"github.com/gianluca-v/django-test-tui/internal/ui/picker"
+	"github.com/gianluca-v/django-test-tui/internal/ui/profilepicker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
 	"github.com/gianluca-v/django-test-tui/internal/ui/tree"
 	"github.com/gianluca-v/django-test-tui/internal/ui/verbose"
@@ -58,6 +59,16 @@ const (
 	// modal shown BEFORE Discovery ever runs, deliberately NOT part of the
 	// tab-cycle order below or the tab bar.
 	ScreenEnginePicker
+	// ScreenProfilePicker is reached only via WithEnvironmentProfiles (2+
+	// named runner.yaml environment profiles configured, spec:
+	// profile-picker-ui, "Multiple profiles prompt selection") -- like
+	// ScreenEnginePicker, it is a blocking modal shown BEFORE Discovery
+	// ever runs, deliberately NOT part of the tab-cycle order below or the
+	// tab bar. If a genuine engine coexistence is ALSO pending, the engine
+	// picker resolves first (see WithEnvironmentProfiles's screen guard);
+	// only once both pickers (whichever apply) have resolved does
+	// Discovery run.
+	ScreenProfilePicker
 )
 
 // next cycles forward: discovery -> environment -> run -> verbose ->
@@ -110,6 +121,8 @@ func (s Screen) label() string {
 		return "Fallback"
 	case ScreenEnginePicker:
 		return "Engine"
+	case ScreenProfilePicker:
+		return "Profile"
 	default:
 		return "?"
 	}
@@ -235,6 +248,27 @@ type Model struct {
 	enginePickerScreen enginepicker.Model
 	engineSelector     EngineSelector
 
+	// envProfilePickerScreen is the environment-profile picker screen's
+	// sub-model (see internal/ui/profilepicker), active only when 2+ named
+	// runner.yaml environment profiles are configured (spec:
+	// profile-picker-ui, "Multiple profiles prompt selection"). envProfiles
+	// is the full list it was seeded with (kept for View's picker-active
+	// check); envProfileSelector receives the user's confirmed choice and
+	// applies it to the composition root's environment-profile selection
+	// (see EnvironmentProfileSelector) -- a nil envProfileSelector (the
+	// default, until WithEnvironmentProfiles is called with 2+ profiles)
+	// means 0 or 1 profile is configured, so discovery runs immediately in
+	// Init, exactly as every pre-PR5 project. showProfilePicker tracks
+	// whether the picker still needs to resolve -- distinct from
+	// m.screen==ScreenProfilePicker, since a pending genuine engine
+	// coexistence takes screen priority (see WithEnvironmentProfiles) and
+	// this flag is what routes back to the profile picker once the engine
+	// pick lands.
+	envProfiles            []environment.Profile
+	envProfilePickerScreen profilepicker.Model
+	envProfileSelector     EnvironmentProfileSelector
+	showProfilePicker      bool
+
 	width, height int
 }
 
@@ -278,7 +312,13 @@ func NewModel(d Discoverer, r TestRunner) Model {
 		// detected; otherwise a tea.WindowSizeMsg's SetSize call against
 		// this seed must never panic even though the picker is never shown.
 		enginePickerScreen: enginepicker.New(nil),
-		clock:              time.Now,
+		// Seeded via profilepicker.New(nil), mirroring
+		// enginePickerScreen's own seeding above -- WithEnvironmentProfiles
+		// overwrites this with the real profiles when 2+ are configured;
+		// otherwise a tea.WindowSizeMsg's SetSize call against this seed
+		// must never panic even though the picker is never shown.
+		envProfilePickerScreen: profilepicker.New(nil),
+		clock:                  time.Now,
 	}
 }
 
@@ -324,6 +364,33 @@ func (m Model) WithEngineChoices(choices []string, selector EngineSelector) Mode
 	return m
 }
 
+// WithEnvironmentProfiles returns m configured to show the profile-picker
+// screen before discovery ever runs (spec: profile-picker-ui, "Multiple
+// profiles prompt selection") -- fewer than 2 profiles leaves m unchanged
+// (the default: discovery runs immediately in Init, no picker, matching
+// spec: "Single/no-profile fast path"). selector receives the user's
+// confirmed pick. cmd/runner calls this with every named runner.yaml
+// environment.profiles entry (see environment.LoadProfiles).
+//
+// If a genuine engine coexistence is ALSO pending (m.screen is already
+// ScreenEnginePicker, see WithEngineChoices), the engine picker keeps
+// screen priority -- showProfilePicker is still recorded, so the
+// engineSelectedMsg handler routes to the profile picker once the engine
+// pick lands, instead of running discovery immediately.
+func (m Model) WithEnvironmentProfiles(profiles []environment.Profile, selector EnvironmentProfileSelector) Model {
+	if len(profiles) < 2 {
+		return m
+	}
+	m.envProfiles = profiles
+	m.envProfilePickerScreen = profilepicker.New(profiles)
+	m.envProfileSelector = selector
+	m.showProfilePicker = true
+	if m.screen != ScreenEnginePicker {
+		m.screen = ScreenProfilePicker
+	}
+	return m
+}
+
 // withClock is test-only (unexported): overrides the wall clock used to
 // stamp a persisted run's started_at/duration, so tests can inject a
 // fixed/stepped fake instead of depending on real time.Now.
@@ -348,11 +415,13 @@ func (m Model) now() time.Time {
 // history loading does real SQLite I/O.
 func (m Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
-	// The engine-picker screen (WithEngineChoices) must resolve before
-	// Discovery ever runs -- see spec: engine-selection, "Coexistence
-	// prompt". discoverCmd fires once the pick lands, via the
-	// engineSelectedMsg handler in Update.
-	if m.discoverer != nil && m.screen != ScreenEnginePicker {
+	// The engine-picker screen (WithEngineChoices) and the profile-picker
+	// screen (WithEnvironmentProfiles) must both resolve before Discovery
+	// ever runs -- see spec: engine-selection, "Coexistence prompt", and
+	// profile-picker-ui, "Multiple profiles prompt selection". discoverCmd
+	// fires once every pending pick has landed, via the engineSelectedMsg/
+	// profileSelectedMsg handlers in Update.
+	if m.discoverer != nil && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker {
 		cmds = append(cmds, discoverCmd(m.discoverer))
 	}
 	if m.store != nil {
@@ -377,6 +446,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyScreen = m.historyScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		m.pickerScreen = m.pickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		m.enginePickerScreen = m.enginePickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
+		m.envProfilePickerScreen = m.envProfilePickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
 		return m, nil
 
 	case treeDiscoveredMsg:
@@ -423,6 +493,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		wasRunning := m.runScreen.State() == runscreen.StateRunning
 		var cmd tea.Cmd
 		m.runScreen, cmd = m.runScreen.Update(msg)
+
+		// A run whose handle implements SetupReporter (PR5's profile
+		// picker -- environment providers were configured for this
+		// profile) surfaces a non-nil SetupError as a run-screen note the
+		// instant the run reaches a terminal state (design: "the run
+		// screen does if sr,ok:=handle.(SetupReporter); ok &&
+		// sr.SetupError()!=nil {...label...}"). Every existing fake/plain
+		// RunHandle (the overwhelming majority) simply fails this type
+		// assertion, so nothing changes for them.
+		if wasRunning && m.runScreen.State().IsTerminal() {
+			if sr, ok := m.runHandle.(SetupReporter); ok {
+				if setupErr := sr.SetupError(); setupErr != nil {
+					m.runNote = fmt.Sprintf("setup failed: %v", setupErr)
+				}
+			}
+		}
 
 		// Persist exactly once, on the Running -> Completed transition
 		// (run_end arrived) -- a cancelled or incomplete run is
@@ -471,6 +557,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// composition root itself produced) surfaces exactly like any other
 	// discovery failure, via the existing discoveryError state.
 	case engineSelectedMsg:
+		if msg.err != nil {
+			m.discoveryState = discoveryError
+			m.discoveryErr = msg.err
+			return m, nil
+		}
+		if m.showProfilePicker {
+			// A 2+ profile pick is still pending -- route to it instead of
+			// running discovery yet (see WithEnvironmentProfiles's screen
+			// priority note).
+			m.screen = ScreenProfilePicker
+			return m, nil
+		}
+		return m, discoverCmd(m.discoverer)
+
+	// profileSelectedMsg is produced by selectProfileCmd once the user's
+	// profile-picker confirmation has been applied to the composition
+	// root's environment-profile selection (see EnvironmentProfileSelector).
+	// A nil err means Discovery may now proceed -- mirrors engineSelectedMsg
+	// exactly. A non-nil err (defensive -- the picker only ever offers
+	// names the composition root itself produced) surfaces exactly like any
+	// other discovery failure.
+	case profileSelectedMsg:
 		if msg.err != nil {
 			m.discoveryState = discoveryError
 			m.discoveryErr = msg.err
@@ -604,10 +712,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Help):
 			m.help.ShowAll = !m.help.ShowAll
 			return m, nil
-		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && key.Matches(msg, m.keys.NextScreen):
+		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && key.Matches(msg, m.keys.NextScreen):
 			m.screen = m.screen.next()
 			return m, nil
-		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && key.Matches(msg, m.keys.PrevScreen):
+		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && key.Matches(msg, m.keys.PrevScreen):
 			m.screen = m.screen.prev()
 			return m, nil
 		case key.Matches(msg, m.keys.RunSelected):
@@ -646,6 +754,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.enginePickerScreen, cmd = m.enginePickerScreen.Update(msg)
 			if choice, ok := m.enginePickerScreen.Confirmed(); ok {
 				return m.confirmEngineChoice(choice)
+			}
+			return m, cmd
+		case ScreenProfilePicker:
+			var cmd tea.Cmd
+			m.envProfilePickerScreen, cmd = m.envProfilePickerScreen.Update(msg)
+			if choice, ok := m.envProfilePickerScreen.Confirmed(); ok {
+				return m.confirmProfileChoice(choice)
 			}
 			return m, cmd
 		case ScreenDiscovery:
@@ -722,6 +837,23 @@ func (m Model) confirmEngineChoice(choice string) (tea.Model, tea.Cmd) {
 	}
 	m.screen = ScreenDiscovery
 	return m, selectEngineCmd(m.engineSelector, choice)
+}
+
+// confirmProfileChoice reacts to the profile picker confirming a choice
+// (spec: profile-picker-ui, "Multiple profiles prompt selection"): it
+// switches to the Discovery screen immediately (the error path, if any,
+// then renders there via discoveryState -- see the profileSelectedMsg
+// handler) and dispatches selectProfileCmd to apply the pick before
+// discovery runs, mirroring confirmEngineChoice. A nil envProfileSelector
+// (should never happen once WithEnvironmentProfiles has been called with
+// 2+ profiles, but guarded defensively) is a no-op.
+func (m Model) confirmProfileChoice(choice string) (tea.Model, tea.Cmd) {
+	if m.envProfileSelector == nil {
+		return m, nil
+	}
+	m.showProfilePicker = false
+	m.screen = ScreenDiscovery
+	return m, selectProfileCmd(m.envProfileSelector, choice)
 }
 
 // openDetailFromRunScreen opens the verbose detail pane for the run
@@ -864,6 +996,8 @@ func (m Model) screenBody() string {
 		return m.fallbackScreen.View()
 	case ScreenEnginePicker:
 		return m.enginePickerScreen.View()
+	case ScreenProfilePicker:
+		return m.envProfilePickerScreen.View()
 	default:
 		return ""
 	}
