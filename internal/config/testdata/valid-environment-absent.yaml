@@ -1,0 +1,4 @@
+project:
+  path: "."
+django:
+  settings_module: "fixtureproj.settings"

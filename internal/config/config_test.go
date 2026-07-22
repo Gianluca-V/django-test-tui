@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -92,7 +93,7 @@ func TestParseProjectConfig_EmptyContentUsesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseProjectConfig() error = %v", err)
 	}
-	if cfg != (ProjectConfig{}) {
+	if !reflect.DeepEqual(cfg, ProjectConfig{}) {
 		t.Errorf("ParseProjectConfig(\"\") = %+v, want zero value", cfg)
 	}
 }
@@ -136,7 +137,7 @@ func TestLoadProjectConfig_MissingFileUsesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadProjectConfig() error = %v", err)
 	}
-	if cfg != (ProjectConfig{}) {
+	if !reflect.DeepEqual(cfg, ProjectConfig{}) {
 		t.Errorf("LoadProjectConfig(missing) = %+v, want zero value", cfg)
 	}
 }

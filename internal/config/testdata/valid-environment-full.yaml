@@ -1,0 +1,26 @@
+project:
+  path: "."
+environment:
+  providers:
+    - name: migrate
+      type: command
+      setup: "python manage.py migrate"
+      teardown: "python manage.py flush --noinput"
+      dir: "."
+      timeout: "30s"
+      env:
+        - "DJANGO_ENV=test"
+    - name: seed
+      type: script
+      kind: bash
+      setup: "scripts/seed.sh"
+    - name: noop-step
+      type: noop
+  profiles:
+    - name: dev
+      interpreter: "/custom/venv/bin/python"
+      settings_module: "fixtureproj.settings"
+      providers:
+        - migrate
+        - seed
+        - noop-step

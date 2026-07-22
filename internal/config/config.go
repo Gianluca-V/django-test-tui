@@ -36,6 +36,13 @@ type ProjectConfig struct {
 		// auto-resolved (environment.DefaultResolver).
 		Path string `yaml:"path,omitempty"`
 	} `yaml:"interpreter,omitempty"`
+
+	// Environment is the Phase-3 additive schema extension: named
+	// profiles composing an interpreter, settings module, and an ordered
+	// list of setup/teardown providers (see environment.go). A zero-value
+	// Environment (the "environment" key absent, or an empty block)
+	// preserves exact pre-Phase-3 behavior (spec: Non-Regression).
+	Environment EnvironmentConfig `yaml:"environment,omitempty"`
 }
 
 // ParseProjectConfig parses and validates runner.yaml content. Unknown
@@ -81,6 +88,9 @@ func (c ProjectConfig) Validate() error {
 	}
 	if c.Interpreter.Path != "" && strings.TrimSpace(c.Interpreter.Path) == "" {
 		return fmt.Errorf("config: interpreter.path must not be blank")
+	}
+	if err := c.Environment.Validate(); err != nil {
+		return err
 	}
 	return nil
 }

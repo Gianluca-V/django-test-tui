@@ -1,0 +1,6 @@
+environment:
+  providers:
+    - name: seed
+      type: script
+      kind: ruby
+      setup: "scripts/seed.rb"

@@ -1,0 +1,8 @@
+environment:
+  providers:
+    - name: migrate
+      type: command
+  profiles:
+    - name: dev
+      providers:
+        - migrate

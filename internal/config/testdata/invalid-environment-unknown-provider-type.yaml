@@ -1,0 +1,9 @@
+environment:
+  providers:
+    - name: migrate
+      type: docker
+      setup: "python manage.py migrate"
+  profiles:
+    - name: dev
+      providers:
+        - migrate

@@ -1,0 +1,6 @@
+environment:
+  providers:
+    - name: migrate
+      type: command
+      setup: "python manage.py migrate"
+      timeout: "not-a-duration"
