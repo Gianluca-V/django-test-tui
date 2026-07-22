@@ -84,10 +84,15 @@ func TestParseProjectConfig_EmptyContentEnvironmentIsZeroValue(t *testing.T) {
 	}
 }
 
+// TestParseProjectConfig_RejectsUnknownProviderType proves a genuinely
+// unknown provider type is rejected. The fixture uses "bogus" (design:
+// "Negative fixture flipped from type: docker to type: bogus... decouples
+// the negative test from any future type: docker"), not "docker" -- this
+// slice does not implement a single-container "docker" provider type.
 func TestParseProjectConfig_RejectsUnknownProviderType(t *testing.T) {
 	_, err := ParseProjectConfig(readTestdata(t, "invalid-environment-unknown-provider-type.yaml"))
 	if err == nil {
-		t.Fatal("ParseProjectConfig() error = nil, want error for unknown provider type \"docker\"")
+		t.Fatal("ParseProjectConfig() error = nil, want error for unknown provider type \"bogus\"")
 	}
 	if !strings.Contains(err.Error(), "type") {
 		t.Errorf("error = %v, want it to name the offending field", err)
@@ -151,5 +156,110 @@ func TestParseProjectConfig_RejectsBadScriptKind(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "kind") {
 		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+}
+
+// TestParseProjectConfig_ValidComposeProfile covers the additive
+// type: compose provider (spec: config-schema, "compose type is
+// accepted"): a full compose ProviderSpec with a service subset, project
+// name, and wait/down timeouts parses and validates successfully.
+func TestParseProjectConfig_ValidComposeProfile(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-environment-compose.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if len(cfg.Environment.Providers) != 1 {
+		t.Fatalf("len(Environment.Providers) = %d, want 1", len(cfg.Environment.Providers))
+	}
+
+	db := cfg.Environment.Providers[0]
+	if db.Name != "db" || db.Type != "compose" {
+		t.Errorf("providers[0] = %+v, want name=db type=compose", db)
+	}
+	if db.ComposeFile != "docker-compose.yml" {
+		t.Errorf("ComposeFile = %q, want %q", db.ComposeFile, "docker-compose.yml")
+	}
+	if db.Project != "myproj" {
+		t.Errorf("Project = %q, want %q", db.Project, "myproj")
+	}
+	wantServices := []string{"web", "redis"}
+	if len(db.Services) != len(wantServices) {
+		t.Fatalf("len(Services) = %d, want %d", len(db.Services), len(wantServices))
+	}
+	for i, s := range wantServices {
+		if db.Services[i] != s {
+			t.Errorf("Services[%d] = %q, want %q", i, db.Services[i], s)
+		}
+	}
+	if db.WaitTimeout != "60s" {
+		t.Errorf("WaitTimeout = %q, want %q", db.WaitTimeout, "60s")
+	}
+	if db.DownTimeout != "20s" {
+		t.Errorf("DownTimeout = %q, want %q", db.DownTimeout, "20s")
+	}
+}
+
+// TestProviderSpec_Validate_Compose table-drives ProviderSpec.Validate's
+// compose-specific rules (spec: config-schema): compose_file is required,
+// and wait_timeout/down_timeout must be well-formed durations when set.
+func TestProviderSpec_Validate_Compose(t *testing.T) {
+	tests := []struct {
+		name    string
+		spec    ProviderSpec
+		wantErr bool
+		errSub  string
+	}{
+		{
+			name: "valid minimal compose",
+			spec: ProviderSpec{Name: "db", Type: "compose", ComposeFile: "docker-compose.yml"},
+		},
+		{
+			name: "valid full compose",
+			spec: ProviderSpec{
+				Name:        "db",
+				Type:        "compose",
+				ComposeFile: "docker-compose.yml",
+				Services:    []string{"web", "redis"},
+				Project:     "myproj",
+				WaitTimeout: "60s",
+				DownTimeout: "20s",
+			},
+		},
+		{
+			name:    "missing compose_file",
+			spec:    ProviderSpec{Name: "db", Type: "compose"},
+			wantErr: true,
+			errSub:  "compose_file",
+		},
+		{
+			name:    "bad wait_timeout",
+			spec:    ProviderSpec{Name: "db", Type: "compose", ComposeFile: "docker-compose.yml", WaitTimeout: "not-a-duration"},
+			wantErr: true,
+			errSub:  "wait_timeout",
+		},
+		{
+			name:    "bad down_timeout",
+			spec:    ProviderSpec{Name: "db", Type: "compose", ComposeFile: "docker-compose.yml", DownTimeout: "not-a-duration"},
+			wantErr: true,
+			errSub:  "down_timeout",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.spec.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Validate() error = nil, want error")
+				}
+				if !strings.Contains(err.Error(), tt.errSub) {
+					t.Errorf("error = %v, want it to mention %q", err, tt.errSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() error = %v, want nil", err)
+			}
+		})
 	}
 }

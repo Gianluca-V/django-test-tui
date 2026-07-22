@@ -79,6 +79,23 @@ func buildOneProvider(spec ProviderSpec) (orchestration.Provider, error) {
 			Env:            spec.Env,
 			Timeout:        timeout,
 		}, nil
+	case "compose":
+		waitTimeout, err := parseTimeout(spec.WaitTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("config: provider %q: %w", spec.Name, err)
+		}
+		downTimeout, err := parseTimeout(spec.DownTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("config: provider %q: %w", spec.Name, err)
+		}
+		return &orchestration.ComposeProvider{
+			NameStr:     spec.Name,
+			ComposeFile: spec.ComposeFile,
+			Project:     spec.Project,
+			Services:    spec.Services,
+			WaitTimeout: waitTimeout,
+			DownTimeout: downTimeout,
+		}, nil
 	default:
 		return nil, fmt.Errorf("config: provider %q: unknown type %q", spec.Name, spec.Type)
 	}

@@ -125,6 +125,108 @@ func TestBuildProviders_UnresolvedTimeoutIsZero(t *testing.T) {
 	}
 }
 
+// TestBuildProviders_ComposeProviderFieldsThreaded proves the compose case
+// in buildOneProvider (spec: "BuildProviders constructs a ComposeProvider"):
+// a valid type: compose ProviderSpec produces an
+// *orchestration.ComposeProvider with every field threaded through,
+// including the wait/down timeout durations parsed from their string form.
+func TestBuildProviders_ComposeProviderFieldsThreaded(t *testing.T) {
+	specs := []ProviderSpec{
+		{
+			Name:        "db",
+			Type:        "compose",
+			ComposeFile: "docker-compose.yml",
+			Project:     "myproj",
+			Services:    []string{"web", "redis"},
+			WaitTimeout: "60s",
+			DownTimeout: "20s",
+		},
+	}
+	profile := ProfileSpec{Name: "dev", Providers: []string{"db"}}
+
+	got, err := BuildProviders(profile, specs)
+	if err != nil {
+		t.Fatalf("BuildProviders() error = %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len(got) = %d, want 1", len(got))
+	}
+
+	composeProv, ok := got[0].(*orchestration.ComposeProvider)
+	if !ok {
+		t.Fatalf("got[0] type = %T, want *orchestration.ComposeProvider", got[0])
+	}
+	if composeProv.Name() != "db" {
+		t.Errorf("Name() = %q, want %q", composeProv.Name(), "db")
+	}
+	if composeProv.ComposeFile != "docker-compose.yml" {
+		t.Errorf("ComposeFile = %q, want %q", composeProv.ComposeFile, "docker-compose.yml")
+	}
+	if composeProv.Project != "myproj" {
+		t.Errorf("Project = %q, want %q", composeProv.Project, "myproj")
+	}
+	if len(composeProv.Services) != 2 || composeProv.Services[0] != "web" || composeProv.Services[1] != "redis" {
+		t.Errorf("Services = %v, want [web redis]", composeProv.Services)
+	}
+	if composeProv.WaitTimeout != 60*time.Second {
+		t.Errorf("WaitTimeout = %v, want 60s", composeProv.WaitTimeout)
+	}
+	if composeProv.DownTimeout != 20*time.Second {
+		t.Errorf("DownTimeout = %v, want 20s", composeProv.DownTimeout)
+	}
+}
+
+// TestBuildProviders_ComposeProviderUnresolvedTimeoutsAreZero triangulates
+// a minimal compose spec (no wait/down timeout set) -- the resulting
+// ComposeProvider must have zero-value durations, letting ComposeProvider's
+// own defaultWaitTimeout/defaultDownTimeout apply, not an error.
+func TestBuildProviders_ComposeProviderUnresolvedTimeoutsAreZero(t *testing.T) {
+	specs := []ProviderSpec{
+		{Name: "db", Type: "compose", ComposeFile: "docker-compose.yml"},
+	}
+	got, err := BuildProviders(ProfileSpec{Providers: []string{"db"}}, specs)
+	if err != nil {
+		t.Fatalf("BuildProviders() error = %v", err)
+	}
+	composeProv := got[0].(*orchestration.ComposeProvider)
+	if composeProv.WaitTimeout != 0 {
+		t.Errorf("WaitTimeout = %v, want 0", composeProv.WaitTimeout)
+	}
+	if composeProv.DownTimeout != 0 {
+		t.Errorf("DownTimeout = %v, want 0", composeProv.DownTimeout)
+	}
+}
+
+// TestBuildProviders_NonComposeProfileUnaffected is the PR2 non-regression
+// triangulation (spec: "No compose provider configured leaves 3a behavior
+// unchanged"): a profile using only command/script/noop providers builds
+// identically whether or not the compose case exists in buildOneProvider.
+func TestBuildProviders_NonComposeProfileUnaffected(t *testing.T) {
+	specs := []ProviderSpec{
+		{Name: "migrate", Type: "command", Setup: "python manage.py migrate"},
+		{Name: "seed", Type: "script", Kind: "bash", Setup: "scripts/seed.sh"},
+		{Name: "noop-step", Type: "noop"},
+	}
+	profile := ProfileSpec{Name: "dev", Providers: []string{"migrate", "seed", "noop-step"}}
+
+	got, err := BuildProviders(profile, specs)
+	if err != nil {
+		t.Fatalf("BuildProviders() error = %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	if _, ok := got[0].(*orchestration.CommandProvider); !ok {
+		t.Errorf("got[0] type = %T, want *orchestration.CommandProvider", got[0])
+	}
+	if _, ok := got[1].(*orchestration.ScriptProvider); !ok {
+		t.Errorf("got[1] type = %T, want *orchestration.ScriptProvider", got[1])
+	}
+	if _, ok := got[2].(*orchestration.NoopProvider); !ok {
+		t.Errorf("got[2] type = %T, want *orchestration.NoopProvider", got[2])
+	}
+}
+
 // TestBuildProviders_UnknownProviderReferenceErrors proves BuildProviders
 // itself fails fast on an unresolved reference, independent of
 // EnvironmentConfig.Validate (defense in depth: callers that construct

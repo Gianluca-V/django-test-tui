@@ -1,0 +1,15 @@
+environment:
+  providers:
+    - name: db
+      type: compose
+      compose_file: "docker-compose.yml"
+      project: "myproj"
+      services:
+        - web
+        - redis
+      wait_timeout: "60s"
+      down_timeout: "20s"
+  profiles:
+    - name: dev
+      providers:
+        - db

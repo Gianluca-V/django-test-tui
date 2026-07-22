@@ -57,7 +57,7 @@ type ProviderSpec struct {
 	Name string `yaml:"name,omitempty"`
 
 	// Type selects the orchestration.Provider implementation: "noop",
-	// "command", or "script".
+	// "command", "script", or "compose".
 	Type string `yaml:"type,omitempty"`
 
 	// Kind selects the script interpreter for type: "script" ("bash",
@@ -86,6 +86,33 @@ type ProviderSpec struct {
 	// Env is appended to the process environment as "KEY=VALUE"
 	// overrides.
 	Env []string `yaml:"env,omitempty"`
+
+	// ComposeFile is the path passed to `docker compose -f`. Required
+	// (non-blank) for type: "compose"; ignored for other types (spec:
+	// config-schema, "compose type is accepted").
+	ComposeFile string `yaml:"compose_file,omitempty"`
+
+	// Services is an optional subset of compose service names to start.
+	// Empty starts every service defined in the compose file. Ignored for
+	// non-"compose" types.
+	Services []string `yaml:"services,omitempty"`
+
+	// Project is the optional `docker compose -p` project name. Empty lets
+	// compose derive its default project name. Ignored for non-"compose"
+	// types.
+	Project string `yaml:"project,omitempty"`
+
+	// WaitTimeout bounds `docker compose up --wait`, as a
+	// time.ParseDuration string (e.g. "60s"). Empty uses
+	// orchestration.ComposeProvider's own default. Ignored for
+	// non-"compose" types.
+	WaitTimeout string `yaml:"wait_timeout,omitempty"`
+
+	// DownTimeout bounds `docker compose down --timeout`, as a
+	// time.ParseDuration string (e.g. "20s"). Empty uses
+	// orchestration.ComposeProvider's own default. Ignored for
+	// non-"compose" types.
+	DownTimeout string `yaml:"down_timeout,omitempty"`
 }
 
 // validProviderTypes enumerates the only Type values ProviderSpec.Validate
@@ -95,6 +122,7 @@ var validProviderTypes = map[string]bool{
 	"noop":    true,
 	"command": true,
 	"script":  true,
+	"compose": true,
 }
 
 // validScriptKinds enumerates the only Kind values accepted for a
@@ -118,7 +146,7 @@ func (p ProviderSpec) Validate() error {
 		return fmt.Errorf("config: environment.providers: name must not be blank")
 	}
 	if !validProviderTypes[p.Type] {
-		return fmt.Errorf("config: environment.providers[%s].type must be one of \"noop\", \"command\", \"script\", got %q", p.Name, p.Type)
+		return fmt.Errorf("config: environment.providers[%s].type must be one of \"noop\", \"command\", \"script\", \"compose\", got %q", p.Name, p.Type)
 	}
 	if (p.Type == "command" || p.Type == "script") && p.Setup == "" {
 		return fmt.Errorf("config: environment.providers[%s].setup must not be blank for type %q", p.Name, p.Type)
@@ -126,9 +154,22 @@ func (p ProviderSpec) Validate() error {
 	if p.Type == "script" && !validScriptKinds[p.Kind] {
 		return fmt.Errorf("config: environment.providers[%s].kind must be one of \"\", \"bash\", \"powershell\", \"python\", \"exec\", got %q", p.Name, p.Kind)
 	}
+	if p.Type == "compose" && p.ComposeFile == "" {
+		return fmt.Errorf("config: environment.providers[%s].compose_file must not be blank for type %q", p.Name, p.Type)
+	}
 	if p.Timeout != "" {
 		if _, err := time.ParseDuration(p.Timeout); err != nil {
 			return fmt.Errorf("config: environment.providers[%s].timeout must be a valid duration (e.g. \"30s\"), got %q: %w", p.Name, p.Timeout, err)
+		}
+	}
+	if p.WaitTimeout != "" {
+		if _, err := time.ParseDuration(p.WaitTimeout); err != nil {
+			return fmt.Errorf("config: environment.providers[%s].wait_timeout must be a valid duration (e.g. \"60s\"), got %q: %w", p.Name, p.WaitTimeout, err)
+		}
+	}
+	if p.DownTimeout != "" {
+		if _, err := time.ParseDuration(p.DownTimeout); err != nil {
+			return fmt.Errorf("config: environment.providers[%s].down_timeout must be a valid duration (e.g. \"20s\"), got %q: %w", p.Name, p.DownTimeout, err)
 		}
 	}
 	return nil

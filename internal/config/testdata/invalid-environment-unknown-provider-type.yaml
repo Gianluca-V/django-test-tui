@@ -1,7 +1,7 @@
 environment:
   providers:
     - name: migrate
-      type: docker
+      type: bogus
       setup: "python manage.py migrate"
   profiles:
     - name: dev
