@@ -74,6 +74,17 @@ func (f *fakeRunner) allCalls() [][]string {
 	return append([][]string{}, f.calls...)
 }
 
+// setSelfCleanRetryDelayForTest overrides the package-level
+// selfCleanRetryDelay for the duration of a test (mirrors pipeline_test.go's
+// pattern for defaultTeardownTimeout), so self-clean's real second `down`
+// attempt doesn't slow the unit-test suite down. It returns a restore func.
+func setSelfCleanRetryDelayForTest(t *testing.T, d time.Duration) func() {
+	t.Helper()
+	orig := selfCleanRetryDelay
+	selfCleanRetryDelay = d
+	return func() { selfCleanRetryDelay = orig }
+}
+
 func containsArg(args []string, want string) bool {
 	for _, a := range args {
 		if a == want {
@@ -86,6 +97,9 @@ func containsArg(args []string, want string) bool {
 // --- 1.2 / 1.3 / 1.4: self-clean ordering (ORPHAN-GUARANTEE) ---
 
 func TestComposeProvider_CancelDuringUp_SelfCleans(t *testing.T) {
+	restoreRetryDelay := setSelfCleanRetryDelayForTest(t, time.Millisecond)
+	defer restoreRetryDelay()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -115,13 +129,19 @@ func TestComposeProvider_CancelDuringUp_SelfCleans(t *testing.T) {
 		t.Fatal("Setup did not return after cancel")
 	}
 
+	// detachedDown retries once (selfCleanRetryDelay apart) to close the
+	// daemon-side straggler race documented on selfCleanRetryDelay -- so
+	// self-clean issues two down attempts, not one.
 	downCalls := fr.callsFor("down")
-	if len(downCalls) != 1 {
-		t.Fatalf("expected exactly 1 self-clean down call, got %d (%v)", len(downCalls), fr.allCalls())
+	if len(downCalls) != 2 {
+		t.Fatalf("expected exactly 2 self-clean down calls (retry), got %d (%v)", len(downCalls), fr.allCalls())
 	}
 }
 
 func TestComposeProvider_UpFailsMidFlight_SelfCleans(t *testing.T) {
+	restoreRetryDelay := setSelfCleanRetryDelayForTest(t, time.Millisecond)
+	defer restoreRetryDelay()
+
 	fr := &fakeRunner{
 		onUp: func(ctx context.Context, args []string) error {
 			return errors.New("pull access denied")
@@ -135,8 +155,8 @@ func TestComposeProvider_UpFailsMidFlight_SelfCleans(t *testing.T) {
 	}
 
 	downCalls := fr.callsFor("down")
-	if len(downCalls) != 1 {
-		t.Fatalf("expected exactly 1 self-clean down call, got %d (%v)", len(downCalls), fr.allCalls())
+	if len(downCalls) != 2 {
+		t.Fatalf("expected exactly 2 self-clean down calls (retry), got %d (%v)", len(downCalls), fr.allCalls())
 	}
 }
 

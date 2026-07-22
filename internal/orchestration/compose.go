@@ -164,16 +164,36 @@ func (p *ComposeProvider) Setup(ctx context.Context) error {
 	return nil
 }
 
+// selfCleanRetryDelay separates the two `down` attempts in detachedDown.
+// When `up` is killed mid-flight (e.g. via context cancellation), the
+// Docker Engine API call it already issued can still land a moment later
+// -- the client process dies, but the daemon-side container create/start
+// it triggered is not itself cancelled. A `down` run immediately after can
+// therefore race a container that "appears" a beat later. A short second
+// attempt catches that straggler without meaningfully slowing Setup's
+// error path. A package variable (not a const) so tests can shrink it to
+// avoid waiting out the real default.
+var selfCleanRetryDelay = 2 * time.Second
+
 // detachedDown runs `docker compose down` on a fresh, DETACHED context
 // (context.Background(), bounded by downTimeout()) so that the very
 // cancellation which triggered self-clean cannot also abort the cleanup
 // itself (mirrors pipeline.go's teardownAndFinish detached-context
-// pattern). Its result is intentionally discarded: this is a best-effort
-// safety net inside Setup's own error path, not a reportable Teardown call.
+// pattern). It runs twice, selfCleanRetryDelay apart, to close the
+// daemon-side straggler race documented on selfCleanRetryDelay. Both
+// results are intentionally discarded: this is a best-effort safety net
+// inside Setup's own error path (docker compose down is idempotent and
+// cheap to repeat), not a reportable Teardown call.
 func (p *ComposeProvider) detachedDown(run dockerRunner) {
-	ctx, cancel := context.WithTimeout(context.Background(), p.downTimeout())
-	defer cancel()
-	_ = run(ctx, p.composeArgs("down", "--timeout", p.downTimeoutSeconds())...)
+	downOnce := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), p.downTimeout())
+		defer cancel()
+		_ = run(ctx, p.composeArgs("down", "--timeout", p.downTimeoutSeconds())...)
+	}
+
+	downOnce()
+	time.Sleep(selfCleanRetryDelay)
+	downOnce()
 }
 
 // Teardown runs `docker compose down --timeout <n>`. It is only ever
