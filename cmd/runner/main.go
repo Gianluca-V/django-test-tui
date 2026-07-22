@@ -78,10 +78,33 @@ type projectRunner struct {
 	// are NOT used here -- those still come exclusively from the ui-passed
 	// profile argument (the existing interpreter/settings-module picker),
 	// keeping that resolution path byte-identical to before this change.
-	// Selecting AMONG multiple named profiles interactively is PR5 scope
-	// (the profile picker UI); PR4 only wires provider building + the
-	// pipeline non-interactively.
+	// Selecting AMONG multiple named profiles interactively was PR4's
+	// deferred scope -- envProfileHolder (below) now carries that
+	// interactive resolution (PR5's profile picker).
 	envProfile environment.Profile
+
+	// envProfileHolder, when non-nil, is the mutable slot the profile-
+	// picker screen's confirmed pick lands in (see envProfileHolder and
+	// ui.WithEnvironmentProfiles) -- resolvedEnvProfile prefers it over the
+	// static envProfile field above, since a struct value copied into the
+	// ui.TestRunner interface at NewModel-time cannot itself be mutated
+	// after the tea.Program starts (design: "Profile threading & picker
+	// UI"). A nil holder (every PR4 test, and any direct construction that
+	// never wires one) falls back to the static field unchanged --
+	// non-regression.
+	envProfileHolder *envProfileHolder
+}
+
+// resolvedEnvProfile returns the named environment profile that should
+// drive this Start call's provider building: the profile-picker's
+// confirmed pick if an envProfileHolder is wired in, otherwise the static
+// envProfile field (set once at construction, e.g. by every PR4 test that
+// predates the picker).
+func (p projectRunner) resolvedEnvProfile() environment.Profile {
+	if p.envProfileHolder != nil {
+		return p.envProfileHolder.get()
+	}
+	return p.envProfile
 }
 
 // StartFallback starts a degraded (no live progress) fallback re-run for
@@ -144,7 +167,7 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		Invocation:      eng.Invocation(),
 	}
 
-	providers, err := buildProviders(p.envProfile)
+	providers, err := buildProviders(p.resolvedEnvProfile())
 	if err != nil {
 		extracted.Cleanup()
 		return nil, err
@@ -239,25 +262,29 @@ func main() {
 	holder, engineChoices := resolveEngineSelection(cwd, projectCfg.Project.Engine)
 
 	// Named environment profiles (runner.yaml's environment.profiles, PR3
-	// schema) are resolved here, non-interactively: the profile picker UI
-	// (PR5) will replace resolveDefaultEnvProfile's first-profile fallback
-	// with an actual user selection when 2+ profiles are configured. Zero
-	// profiles resolves to the zero-value Profile -- no providers, no
-	// pipeline overhead (spec: profile-picker-ui, "No profiles
-	// configured"). A LoadProfiles failure (e.g. an unresolved provider
-	// reference) blocks launch, matching the existing "Invalid config
-	// blocks launch" contract for runner.yaml.
+	// schema) are resolved here: 0 or 1 profile auto-selects non-
+	// interactively (spec: profile-picker-ui, "Single/no-profile fast
+	// path" -- zero profiles resolves to the zero-value Profile, no
+	// providers, no pipeline overhead). 2+ profiles seeds envProfileHolder
+	// with the first profile as an interim default, but
+	// ui.WithEnvironmentProfiles (below) shows the profile-picker screen
+	// before Discovery ever runs, and the user's confirmed pick overwrites
+	// this seed via envProfileHolder.SelectProfile (design: "profile
+	// threading & picker UI"). A LoadProfiles failure (e.g. an unresolved
+	// provider reference) blocks launch, matching the existing "Invalid
+	// config blocks launch" contract for runner.yaml.
 	envProfiles, err := environment.LoadProfiles(projectCfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
 	}
-	envProfile := resolveDefaultEnvProfile(envProfiles)
+	envHolder := &envProfileHolder{profiles: envProfiles, selected: resolveDefaultEnvProfile(envProfiles)}
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder, envProfile: envProfile}).
+	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder, envProfileHolder: envHolder}).
 		WithStore(store).
 		WithEnvironment(projectEnvironmentResolver{dir: cwd}).
-		WithEngineChoices(engineChoices, holder)
+		WithEngineChoices(engineChoices, holder).
+		WithEnvironmentProfiles(envProfiles, envHolder)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)

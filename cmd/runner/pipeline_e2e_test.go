@@ -187,3 +187,77 @@ func TestProjectRunner_Start_WithCommandProvider_SetupBeforeRunTeardownAfter(t *
 		t.Fatalf("marker.txt still present after Done() (stat err = %v); want Teardown to have removed it AFTER the run finished", statErr)
 	}
 }
+
+// TestProjectRunner_Start_UsesHolderSelectedProfile_NotDefault_RealSpawn is
+// PR5's own pipeline-wiring proof (task 5.4: "assert the selected profile
+// actually reaches the pipeline wiring"): an envProfileHolder seeded with
+// "dev" (a zero-provider profile) as the interim default, but then
+// explicitly SelectProfile("ci")'d -- exactly what the profile-picker
+// screen's confirmed pick does via ui.EnvironmentProfileSelector -- must
+// make projectRunner.Start build "ci"'s real command provider, not "dev"'s
+// empty one. Proven the same way
+// TestProjectRunner_Start_WithCommandProvider_SetupBeforeRunTeardownAfter
+// proves Setup-before-spawn: manage.py only emits run_end once marker.txt
+// (created by "ci"'s provider) already exists -- if Start had used the
+// stale "dev" default instead, no provider would run, no marker would ever
+// appear, and the process would exit non-zero with no run_end (observed as
+// this test timing out).
+func TestProjectRunner_Start_UsesHolderSelectedProfile_NotDefault_RealSpawn(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real subprocess wiring e2e in -short mode")
+	}
+	pythonExe := findWiringTestPython(t)
+	dir := t.TempDir()
+	writeWiringMarkerCheckManagePy(t, dir)
+
+	markerPath := filepath.Join(dir, "marker.txt")
+	setupCmd, teardownCmd := markerFileCommands(markerPath)
+
+	holder, _ := resolveEngineSelection(dir, "")
+	devProfile := environment.Profile{Name: "dev"} // no providers -- the interim default
+	ciProfile := environment.Profile{
+		Name: "ci",
+		Providers: []config.ProviderSpec{
+			{Name: "marker", Type: "command", Setup: setupCmd, Teardown: teardownCmd},
+		},
+	}
+	envHolder := &envProfileHolder{
+		profiles: []environment.Profile{devProfile, ciProfile},
+		selected: devProfile, // resolveDefaultEnvProfile's own interim seed
+	}
+	if err := envHolder.SelectProfile("ci"); err != nil {
+		t.Fatalf("SelectProfile() error = %v", err)
+	}
+
+	r := projectRunner{dir: dir, holder: holder, envProfileHolder: envHolder}
+
+	profile := environment.Profile{Interpreter: environment.Interpreter{Path: pythonExe, Source: "e2e"}}
+	handle, err := r.Start(nil, profile)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	run, ok := handle.(*orchestration.Run)
+	if !ok {
+		t.Fatalf("Start() returned %T, want *orchestration.Run for the selected profile's provider", handle)
+	}
+
+	select {
+	case ev := <-handle.Events():
+		if ev.Event != pyshim.EventRunEnd {
+			t.Fatalf("first event = %v (setupErr=%v), want run_end (proves the SELECTED \"ci\" profile's provider ran, not the stale \"dev\" default)", ev.Event, run.SetupError())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for run_end -- the selected profile's provider likely never ran")
+	}
+
+	select {
+	case <-handle.Done():
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for Done()")
+	}
+
+	if err := run.SetupError(); err != nil {
+		t.Fatalf("SetupError() = %v, want nil", err)
+	}
+}
