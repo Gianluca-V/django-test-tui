@@ -3,6 +3,7 @@ package orchestration
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,15 +28,33 @@ type fakeProvider struct {
 	setupErr   error
 	setupDelay time.Duration
 
+	// teardownErr, if non-nil, is returned by Teardown after recording.
+	teardownErr error
+	// teardownPanic, if non-nil, is panicked with instead of returning
+	// normally -- used to test that a panicking Teardown is recovered rather
+	// than crashing the process or aborting the rest of the LIFO sweep.
+	teardownPanic interface{}
+	// teardownBlock, if non-nil, is read from (and never sent on by the
+	// test) so Teardown blocks forever, ignoring ctx entirely -- simulating
+	// a provider whose cleanup does not honor context cancellation, the
+	// worst case the bounded-teardown-timeout backstop must survive.
+	teardownBlock chan struct{}
+
 	mu            sync.Mutex
 	setupRec      *[]string
 	teardownRec   *[]string
 	teardownCalls int32
+
+	// setupEntered is set the instant Setup is invoked, before any delay or
+	// ctx wait, so tests can deterministically poll for "Setup is in flight"
+	// instead of relying on a fixed sleep.
+	setupEntered int32
 }
 
 func (f *fakeProvider) Name() string { return f.name }
 
 func (f *fakeProvider) Setup(ctx context.Context) error {
+	atomic.StoreInt32(&f.setupEntered, 1)
 	if f.setupDelay > 0 {
 		select {
 		case <-time.After(f.setupDelay):
@@ -54,14 +73,42 @@ func (f *fakeProvider) Setup(ctx context.Context) error {
 	return nil
 }
 
-func (f *fakeProvider) Teardown(ctx context.Context) error {
-	atomic.AddInt32(&f.teardownCalls, 1)
+// setupStarted reports whether Setup has been entered, even if it is still
+// in flight (e.g. waiting out setupDelay).
+func (f *fakeProvider) setupStarted() bool {
+	return atomic.LoadInt32(&f.setupEntered) == 1
+}
+
+// setupCompleted reports whether Setup has already finished successfully
+// (i.e. this provider's name was recorded into setupRec).
+func (f *fakeProvider) setupCompleted() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.setupRec == nil {
+		return false
+	}
+	for _, n := range *f.setupRec {
+		if n == f.name {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeProvider) Teardown(ctx context.Context) error {
+	atomic.AddInt32(&f.teardownCalls, 1)
+	if f.teardownBlock != nil {
+		<-f.teardownBlock
+	}
+	f.mu.Lock()
 	if f.teardownRec != nil {
 		*f.teardownRec = append(*f.teardownRec, f.name)
 	}
-	return nil
+	f.mu.Unlock()
+	if f.teardownPanic != nil {
+		panic(f.teardownPanic)
+	}
+	return f.teardownErr
 }
 
 func (f *fakeProvider) teardownCount() int32 {
@@ -138,8 +185,16 @@ func TestPipeline_OrderedSetup_ReverseTeardown(t *testing.T) {
 
 	r := p.Start(context.Background())
 
-	// Let setup+spawn happen, then finish the inner run to trigger teardown.
-	time.Sleep(20 * time.Millisecond)
+	// Wait deterministically until setup+spawn have happened (the inner
+	// handle is stored) instead of sleeping a fixed duration, then finish
+	// the inner run to trigger teardown.
+	deadline := time.Now().Add(testTimeout)
+	for r.currentInner() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("inner run never became active")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	inner.finish()
 	waitForDone(t, r)
 
@@ -199,6 +254,18 @@ func TestPipeline_SetupFailure_AbortsRollsBackNeverSpawns(t *testing.T) {
 	if err := sr.SetupError(); err == nil || !errors.Is(err, failErr) {
 		t.Fatalf("SetupError() = %v, want wrapping %v", err, failErr)
 	}
+
+	// A setup failure must emit ZERO events and never signal fallback (see
+	// design: "Setup-failure surfacing... emits zero events and no fallback
+	// signal").
+	if ev, ok := <-r.Events(); ok {
+		t.Fatalf("Events() delivered %v, want channel closed with zero events", ev)
+	}
+	select {
+	case sig := <-r.Fallback():
+		t.Fatalf("Fallback() delivered %v, want no signal", sig)
+	default:
+	}
 }
 
 // --- 2.4: cancel during setup -------------------------------------------
@@ -222,8 +289,17 @@ func TestPipeline_CancelDuringSetup_StopsFurtherProvidersTearsDownStarted(t *tes
 
 	r := p.Start(context.Background())
 
-	// Give A time to finish setup and B time to start (but not finish).
-	time.Sleep(50 * time.Millisecond)
+	// Wait deterministically until A has finished setup and B's Setup is
+	// confirmed in flight (but not finished), instead of sleeping a fixed
+	// duration -- see PR2's "Test-Writing Gotchas" note: a fixed sleep can
+	// race the goroutine scheduler.
+	deadline := time.Now().Add(testTimeout)
+	for !a.setupCompleted() || !b.setupStarted() {
+		if time.Now().After(deadline) {
+			t.Fatal("setup never reached the expected in-flight state (A done, B started)")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if err := r.Cancel(); err != nil {
 		t.Fatalf("Cancel() error = %v, want nil", err)
 	}
@@ -242,6 +318,17 @@ func TestPipeline_CancelDuringSetup_StopsFurtherProvidersTearsDownStarted(t *tes
 	wantTeardown := []string{"A"}
 	if !equalStrings(teardownOrder, wantTeardown) {
 		t.Fatalf("teardown order = %v, want %v", teardownOrder, wantTeardown)
+	}
+
+	// Cancel-during-setup must also emit ZERO events and never signal
+	// fallback -- same contract as setup-failure (see design).
+	if ev, ok := <-r.Events(); ok {
+		t.Fatalf("Events() delivered %v, want channel closed with zero events", ev)
+	}
+	select {
+	case sig := <-r.Fallback():
+		t.Fatalf("Fallback() delivered %v, want no signal", sig)
+	default:
 	}
 }
 
@@ -330,14 +417,21 @@ func TestPipeline_TeardownExactlyOnce_CancelDuringRun(t *testing.T) {
 }
 
 func TestPipeline_TeardownExactlyOnce_CancelDuringSetup(t *testing.T) {
-	a := &fakeProvider{name: "A"}
+	var setupOrder []string
+	a := &fakeProvider{name: "A", setupRec: &setupOrder}
 	b := &fakeProvider{name: "B", setupDelay: 300 * time.Millisecond}
 	p := Pipeline{
 		Providers: []Provider{a, b},
 		Spawn:     func(ctx context.Context) (InnerRunHandle, error) { return newFakeInnerRun(), nil },
 	}
 	r := p.Start(context.Background())
-	time.Sleep(50 * time.Millisecond)
+	deadline := time.Now().Add(testTimeout)
+	for !a.setupCompleted() || !b.setupStarted() {
+		if time.Now().After(deadline) {
+			t.Fatal("setup never reached the expected in-flight state (A done, B started)")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	r.Cancel()
 	waitForDone(t, r)
 	if a.teardownCount() != 1 {
@@ -426,12 +520,21 @@ func TestPipeline_CancelForwardRace_NotLost(t *testing.T) {
 	// Cancel arrives while Spawn is still executing -- inner does not exist
 	// yet in the pipeline's bookkeeping.
 	go r.Cancel()
-	// Give Cancel() a moment to run past its inner==nil check before Spawn
-	// returns, to actually exercise the race window.
-	time.Sleep(20 * time.Millisecond)
+	// Wait deterministically until Cancel() has recorded cancelled=true
+	// (which happens inside the same critical section that checks inner ==
+	// nil) before releasing Spawn, instead of sleeping a fixed duration --
+	// this guarantees Cancel()'s inner==nil check has already run and
+	// actually exercises the race window every time.
+	deadline := time.Now().Add(testTimeout)
+	for !r.isCancelled() {
+		if time.Now().After(deadline) {
+			t.Fatal("Cancel() never recorded cancelled=true")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	close(releaseSpawn)
 
-	deadline := time.Now().Add(testTimeout)
+	deadline = time.Now().Add(testTimeout)
 	for inner.cancelCount() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("inner.Cancel() was never called -- cancel-forward race lost the signal")
@@ -516,6 +619,161 @@ func (p *recordingCtxProvider) Teardown(ctx context.Context) error {
 	return nil
 }
 
+// --- bounded teardown timeout (resilience fix 1) -------------------------
+
+// TestPipeline_TeardownTimeout_HungProviderDoesNotBlockDone proves that a
+// provider whose Teardown ignores context cancellation and blocks forever
+// (e.g. a command provider whose subprocess never exits) cannot stall
+// Run.Done() forever -- teardownOneBounded gives up on it once
+// defaultTeardownTimeout elapses, and the rest of the LIFO stack still
+// tears down.
+func TestPipeline_TeardownTimeout_HungProviderDoesNotBlockDone(t *testing.T) {
+	oldTimeout := defaultTeardownTimeout
+	defaultTeardownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { defaultTeardownTimeout = oldTimeout })
+
+	var teardownOrder []string
+	x := &fakeProvider{name: "X", teardownRec: &teardownOrder}
+	hang := &fakeProvider{name: "HANG", teardownRec: &teardownOrder, teardownBlock: make(chan struct{})}
+	z := &fakeProvider{name: "Z", teardownRec: &teardownOrder}
+
+	inner := newFakeInnerRun()
+	p := Pipeline{
+		Providers: []Provider{x, hang, z},
+		Spawn:     func(ctx context.Context) (InnerRunHandle, error) { return inner, nil },
+	}
+	r := p.Start(context.Background())
+	deadline := time.Now().Add(testTimeout)
+	for r.currentInner() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("inner run never became active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	inner.finish()
+
+	start := time.Now()
+	waitForDone(t, r)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Done() took %v to resolve, want bounded by defaultTeardownTimeout (%v)", elapsed, defaultTeardownTimeout)
+	}
+
+	// LIFO order is Z, HANG, X: Z tears down before the hang is even
+	// attempted, and X (set up before the hang) must still tear down after
+	// the hang times out -- a hung provider must not block the rest of the
+	// LIFO stack.
+	if z.teardownCount() != 1 {
+		t.Fatalf("Z.Teardown called %d times, want 1", z.teardownCount())
+	}
+	if x.teardownCount() != 1 {
+		t.Fatalf("X.Teardown called %d times, want 1", x.teardownCount())
+	}
+
+	tr, ok := interface{}(r).(TeardownReporter)
+	if !ok {
+		t.Fatalf("Run does not implement TeardownReporter")
+	}
+	if err := tr.TeardownError(); err == nil || !strings.Contains(err.Error(), "HANG") {
+		t.Fatalf("TeardownError() = %v, want an error naming provider HANG", err)
+	}
+}
+
+// --- panic recovery during teardown (resilience fix 2) -------------------
+
+// TestPipeline_TeardownPanic_DoesNotCrashRestStillTornDownLIFO proves a
+// panicking Teardown is recovered instead of unwinding the lifecycle
+// goroutine: the process does not crash, the other providers still tear
+// down LIFO, Done() resolves, and the panic is surfaced as an error.
+func TestPipeline_TeardownPanic_DoesNotCrashRestStillTornDownLIFO(t *testing.T) {
+	var teardownOrder []string
+	x := &fakeProvider{name: "X", teardownRec: &teardownOrder}
+	panicker := &fakeProvider{name: "PANIC", teardownRec: &teardownOrder, teardownPanic: "boom"}
+	z := &fakeProvider{name: "Z", teardownRec: &teardownOrder}
+
+	inner := newFakeInnerRun()
+	p := Pipeline{
+		Providers: []Provider{x, panicker, z},
+		Spawn:     func(ctx context.Context) (InnerRunHandle, error) { return inner, nil },
+	}
+	r := p.Start(context.Background())
+	deadline := time.Now().Add(testTimeout)
+	for r.currentInner() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("inner run never became active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	inner.finish()
+	// If the panic were not recovered, it would unwind the lifecycle
+	// goroutine (crashing the test binary) before waitForDone could ever
+	// observe Done() closing.
+	waitForDone(t, r)
+
+	if x.teardownCount() != 1 {
+		t.Fatalf("X.Teardown called %d times, want 1", x.teardownCount())
+	}
+	if z.teardownCount() != 1 {
+		t.Fatalf("Z.Teardown called %d times, want 1", z.teardownCount())
+	}
+	wantTeardown := []string{"Z", "PANIC", "X"}
+	if !equalStrings(teardownOrder, wantTeardown) {
+		t.Fatalf("teardown order = %v, want %v (a panicking Teardown must not stop the rest of LIFO)", teardownOrder, wantTeardown)
+	}
+
+	tr, ok := interface{}(r).(TeardownReporter)
+	if !ok {
+		t.Fatalf("Run does not implement TeardownReporter")
+	}
+	err := tr.TeardownError()
+	if err == nil || !strings.Contains(err.Error(), "PANIC") {
+		t.Fatalf("TeardownError() = %v, want an error naming provider PANIC", err)
+	}
+}
+
+// --- teardown error aggregation (resilience fix 3) ------------------------
+
+// TestPipeline_TeardownError_AggregatedAcrossAllLIFOEvenWhenMiddleFails
+// proves a failing Teardown at a middle index does not stop teardown of the
+// providers before or after it in LIFO order, and that the aggregated
+// error is retrievable via TeardownError().
+func TestPipeline_TeardownError_AggregatedAcrossAllLIFOEvenWhenMiddleFails(t *testing.T) {
+	var teardownOrder []string
+	failMiddle := errors.New("middle teardown failed")
+	x := &fakeProvider{name: "X", teardownRec: &teardownOrder}
+	mid := &fakeProvider{name: "MID", teardownRec: &teardownOrder, teardownErr: failMiddle}
+	z := &fakeProvider{name: "Z", teardownRec: &teardownOrder}
+
+	inner := newFakeInnerRun()
+	p := Pipeline{
+		Providers: []Provider{x, mid, z},
+		Spawn:     func(ctx context.Context) (InnerRunHandle, error) { return inner, nil },
+	}
+	r := p.Start(context.Background())
+	deadline := time.Now().Add(testTimeout)
+	for r.currentInner() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("inner run never became active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	inner.finish()
+	waitForDone(t, r)
+
+	wantTeardown := []string{"Z", "MID", "X"}
+	if !equalStrings(teardownOrder, wantTeardown) {
+		t.Fatalf("teardown order = %v, want %v (a failing middle Teardown must not stop the rest of LIFO)", teardownOrder, wantTeardown)
+	}
+
+	tr, ok := interface{}(r).(TeardownReporter)
+	if !ok {
+		t.Fatalf("Run does not implement TeardownReporter")
+	}
+	err := tr.TeardownError()
+	if err == nil || !errors.Is(err, failMiddle) {
+		t.Fatalf("TeardownError() = %v, want wrapping %v", err, failMiddle)
+	}
+}
+
 // --- helpers ---------------------------------------------------------
 
 // currentInner exposes Run's internal inner-handle state to tests so they
@@ -525,6 +783,15 @@ func (r *Run) currentInner() InnerRunHandle {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.inner
+}
+
+// isCancelled exposes Run's internal cancelled flag to tests so they can
+// deterministically wait until Cancel()'s critical section has run (instead
+// of sleeping a fixed duration) when testing the cancel-forward race.
+func (r *Run) isCancelled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cancelled
 }
 
 func equalStrings(a, b []string) bool {
