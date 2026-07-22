@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,18 @@ const defaultDownTimeout = 20 * time.Second
 // clear error instead of the pipeline's own setup-failure path timing out
 // indefinitely.
 const daemonProbeTimeout = 10 * time.Second
+
+// defaultWaitTimeout bounds `up --wait` when ComposeProvider.WaitTimeout is
+// unset, so a service that never reports healthy cannot hang Setup (and
+// therefore the whole pipeline) indefinitely. 120s comfortably covers a
+// typical image pull plus a slow-starting healthcheck while still being a
+// real backstop, not an unbounded wait.
+const defaultWaitTimeout = 120 * time.Second
+
+// psProbeTimeout bounds each individual `docker compose ps -a -q` poll call
+// issued by detachedDown while confirming self-clean actually removed every
+// container.
+const psProbeTimeout = 10 * time.Second
 
 // dockerRunner invokes the docker CLI with the given args and returns its
 // error (non-zero exit or a context-driven failure). It is an injectable
@@ -38,6 +51,24 @@ type dockerRunner func(ctx context.Context, args ...string) error
 func execDockerRunner(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	return cmd.Run()
+}
+
+// dockerOutputRunner invokes the docker CLI and returns its captured
+// stdout. Unlike dockerRunner, this DOES capture output -- it exists only
+// for short-lived, read-only, always-exiting queries (currently just
+// `compose ps -a -q`), where the pipe-hang hazard execDockerRunner's doc
+// comment describes does not apply: `ps` is not a long-lived process that
+// self-clean might need to kill mid-flight, it runs to completion and
+// exits on its own. It is an injectable seam so detachedDown's poll loop
+// is unit-testable with a fake CLI.
+type dockerOutputRunner func(ctx context.Context, args ...string) (string, error)
+
+// execDockerOutputRunner is the default dockerOutputRunner: it shells out
+// to the real docker CLI and captures stdout.
+func execDockerOutputRunner(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	out, err := cmd.Output()
+	return string(out), err
 }
 
 // ComposeProvider is a Provider that brings up (Setup) and tears down
@@ -67,6 +98,10 @@ type ComposeProvider struct {
 	// run is the injectable dockerRunner seam. nil selects
 	// execDockerRunner (the real docker CLI).
 	run dockerRunner
+	// psRun is the injectable dockerOutputRunner seam used only by
+	// detachedDown's poll loop. nil selects execDockerOutputRunner (the
+	// real docker CLI).
+	psRun dockerOutputRunner
 }
 
 // Name returns NameStr.
@@ -79,6 +114,24 @@ func (p *ComposeProvider) runner() dockerRunner {
 		return p.run
 	}
 	return execDockerRunner
+}
+
+// psRunner returns the configured dockerOutputRunner, defaulting to the
+// real docker CLI when none was injected.
+func (p *ComposeProvider) psRunner() dockerOutputRunner {
+	if p.psRun != nil {
+		return p.psRun
+	}
+	return execDockerOutputRunner
+}
+
+// waitTimeout returns WaitTimeout, or defaultWaitTimeout if unset -- Setup
+// always bounds `up --wait`, it never waits unboundedly.
+func (p *ComposeProvider) waitTimeout() time.Duration {
+	if p.WaitTimeout > 0 {
+		return p.WaitTimeout
+	}
+	return defaultWaitTimeout
 }
 
 // downTimeout returns DownTimeout, or defaultDownTimeout if unset.
@@ -117,21 +170,32 @@ func (p *ComposeProvider) composeArgs(sub string, extra ...string) []string {
 // calls Teardown for a provider whose Setup did not succeed (see
 // provider.go's Provider.Teardown doc and design: "THE CRUX -- self-
 // cleaning Setup (no-orphan guarantee)").
-func (p *ComposeProvider) Setup(ctx context.Context) error {
+func (p *ComposeProvider) Setup(ctx context.Context) (err error) {
 	run := p.runner()
+	psRun := p.psRunner()
 
 	probeCtx, cancel := context.WithTimeout(ctx, daemonProbeTimeout)
-	err := run(probeCtx, "info")
+	probeErr := run(probeCtx, "info")
 	cancel()
-	if err != nil {
+	if probeErr != nil {
 		// Nothing was ever started -- no cleanup needed.
-		return fmt.Errorf("orchestration: Docker daemon not running or not installed: %w", err)
+		return fmt.Errorf("orchestration: Docker daemon not running or not installed: %w", probeErr)
 	}
 
 	cleaned := false
 	defer func() {
-		if !cleaned {
-			p.detachedDown(run)
+		if cleaned {
+			return
+		}
+		// self-clean failures must never be silently swallowed (a leaked
+		// container must be distinguishable from a clean failure) -- fold
+		// detachedDown's own error, if any, into the error Setup returns.
+		if cleanErr := p.detachedDown(run, psRun); cleanErr != nil {
+			if err != nil {
+				err = fmt.Errorf("%w (self-clean also failed, containers may be leaked: %v)", err, cleanErr)
+			} else {
+				err = fmt.Errorf("self-clean failed, containers may be leaked: %w", cleanErr)
+			}
 		}
 	}()
 
@@ -139,14 +203,12 @@ func (p *ComposeProvider) Setup(ctx context.Context) error {
 	if p.Project != "" {
 		upArgs = append(upArgs, "-p", p.Project)
 	}
-	upArgs = append(upArgs, "up", "-d", "--wait")
-	if p.WaitTimeout > 0 {
-		upArgs = append(upArgs, "--wait-timeout", strconv.Itoa(int(p.WaitTimeout.Seconds())))
-	}
+	upArgs = append(upArgs, "up", "-d", "--wait", "--wait-timeout", strconv.Itoa(int(p.waitTimeout().Seconds())))
 	upArgs = append(upArgs, p.Services...)
 
-	if err := run(ctx, upArgs...); err != nil {
-		return fmt.Errorf("orchestration: docker compose up failed: %w", err)
+	if upErr := run(ctx, upArgs...); upErr != nil {
+		err = fmt.Errorf("orchestration: docker compose up failed: %w", upErr)
+		return err
 	}
 
 	// The cancel-arrives-between-up-completing-and-Setup-returning window:
@@ -154,7 +216,8 @@ func (p *ComposeProvider) Setup(ctx context.Context) error {
 	// its own internal work finished. Rechecking ctx.Err() here makes cancel
 	// semantics uniform -- a cancelled run never reports a spuriously-
 	// successful Setup, and the deferred self-clean still fires.
-	if err := ctx.Err(); err != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
 		return err
 	}
 
@@ -164,36 +227,78 @@ func (p *ComposeProvider) Setup(ctx context.Context) error {
 	return nil
 }
 
-// selfCleanRetryDelay separates the two `down` attempts in detachedDown.
-// When `up` is killed mid-flight (e.g. via context cancellation), the
-// Docker Engine API call it already issued can still land a moment later
-// -- the client process dies, but the daemon-side container create/start
-// it triggered is not itself cancelled. A `down` run immediately after can
-// therefore race a container that "appears" a beat later. A short second
-// attempt catches that straggler without meaningfully slowing Setup's
-// error path. A package variable (not a const) so tests can shrink it to
-// avoid waiting out the real default.
-var selfCleanRetryDelay = 2 * time.Second
+// selfCleanPollInterval is how often detachedDown polls `docker compose ps`
+// while waiting for a self-cleaned project's containers to reach zero. A
+// package variable (not a const) so tests can shrink it.
+var selfCleanPollInterval = 200 * time.Millisecond
+
+// selfCleanPollMargin extends detachedDown's total poll budget beyond a
+// single down call's downTimeout(), giving the loop headroom to issue a
+// re-down on a straggler and still observe it clear before giving up. A
+// package variable (not a const) so tests can shrink it.
+var selfCleanPollMargin = 10 * time.Second
 
 // detachedDown runs `docker compose down` on a fresh, DETACHED context
 // (context.Background(), bounded by downTimeout()) so that the very
 // cancellation which triggered self-clean cannot also abort the cleanup
 // itself (mirrors pipeline.go's teardownAndFinish detached-context
-// pattern). It runs twice, selfCleanRetryDelay apart, to close the
-// daemon-side straggler race documented on selfCleanRetryDelay. Both
-// results are intentionally discarded: this is a best-effort safety net
-// inside Setup's own error path (docker compose down is idempotent and
-// cheap to repeat), not a reportable Teardown call.
-func (p *ComposeProvider) detachedDown(run dockerRunner) {
-	downOnce := func() {
+// pattern). After each `down` it polls `docker compose ps -a -q` until the
+// project reports zero containers, re-issuing `down` whenever stragglers
+// remain -- closing the race where a daemon-side container create/start
+// (already in flight when `up`'s client process was killed) lands after
+// the first `down` already ran. Polling is bounded by
+// downTimeout()+selfCleanPollMargin, not a fixed attempt count, so it
+// closes the race for any straggler landing before the deadline rather
+// than only within a fixed short window. It returns a non-nil error
+// describing why cleanup could not be confirmed complete, so a possible
+// orphaned-container leak is always observable to Setup's caller instead
+// of silently discarded.
+func (p *ComposeProvider) detachedDown(run dockerRunner, psRun dockerOutputRunner) error {
+	deadline := time.Now().Add(p.downTimeout() + selfCleanPollMargin)
+
+	downOnce := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), p.downTimeout())
 		defer cancel()
-		_ = run(ctx, p.composeArgs("down", "--timeout", p.downTimeoutSeconds())...)
+		return run(ctx, p.composeArgs("down", "--timeout", p.downTimeoutSeconds())...)
 	}
 
-	downOnce()
-	time.Sleep(selfCleanRetryDelay)
-	downOnce()
+	remainingCount := func() (int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), psProbeTimeout)
+		defer cancel()
+		out, err := psRun(ctx, p.composeArgs("ps", "-a", "-q")...)
+		if err != nil {
+			return -1, err
+		}
+		out = strings.TrimSpace(out)
+		if out == "" {
+			return 0, nil
+		}
+		return len(strings.Split(out, "\n")), nil
+	}
+
+	var lastDownErr, lastPsErr error
+	var lastCount int
+	for {
+		lastDownErr = downOnce()
+
+		lastCount, lastPsErr = remainingCount()
+		if lastPsErr == nil && lastCount == 0 {
+			return nil
+		}
+
+		if time.Now().After(deadline) {
+			switch {
+			case lastDownErr != nil:
+				return fmt.Errorf("self-clean down failed: %w", lastDownErr)
+			case lastPsErr != nil:
+				return fmt.Errorf("self-clean could not confirm containers removed (ps failed): %w", lastPsErr)
+			default:
+				return fmt.Errorf("self-clean deadline exceeded with %d container(s) still present", lastCount)
+			}
+		}
+
+		time.Sleep(selfCleanPollInterval)
+	}
 }
 
 // Teardown runs `docker compose down --timeout <n>`. It is only ever

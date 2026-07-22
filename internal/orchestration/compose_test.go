@@ -3,6 +3,7 @@ package orchestration
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,14 @@ type fakeRunner struct {
 	onInfo error
 	onUp   func(ctx context.Context, args []string) error
 	onDown error
+
+	// onPs, if set, is called with the zero-based index of this ps call
+	// (across the whole test) and returns the container ids `docker
+	// compose ps -a -q` should report, or an error. If unset, ps calls
+	// always report zero containers (no stragglers) -- matching the common
+	// case where self-clean's first down already fully cleaned up.
+	onPs    func(callIndex int) ([]string, error)
+	psCalls int
 }
 
 func (f *fakeRunner) run(ctx context.Context, args ...string) error {
@@ -42,14 +51,33 @@ func (f *fakeRunner) run(ctx context.Context, args ...string) error {
 	return nil
 }
 
-// subcommand returns the docker/compose subcommand ("info", "up", "down") an
-// argv is invoking, by scanning for the first recognizable token -- good
-// enough for tests where compose file/service names never collide with
-// these subcommand tokens.
+// ps is a dockerOutputRunner double for detachedDown's poll loop.
+func (f *fakeRunner) ps(ctx context.Context, args ...string) (string, error) {
+	call := append([]string{}, args...)
+	f.mu.Lock()
+	f.calls = append(f.calls, call)
+	idx := f.psCalls
+	f.psCalls++
+	f.mu.Unlock()
+
+	if f.onPs == nil {
+		return "", nil
+	}
+	ids, err := f.onPs(idx)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(ids, "\n"), nil
+}
+
+// subcommand returns the docker/compose subcommand ("info", "up", "down",
+// "ps") an argv is invoking, by scanning for the first recognizable token
+// -- good enough for tests where compose file/service names never collide
+// with these subcommand tokens.
 func subcommand(args []string) string {
 	for _, a := range args {
 		switch a {
-		case "info", "up", "down":
+		case "info", "up", "down", "ps":
 			return a
 		}
 	}
@@ -74,15 +102,20 @@ func (f *fakeRunner) allCalls() [][]string {
 	return append([][]string{}, f.calls...)
 }
 
-// setSelfCleanRetryDelayForTest overrides the package-level
-// selfCleanRetryDelay for the duration of a test (mirrors pipeline_test.go's
-// pattern for defaultTeardownTimeout), so self-clean's real second `down`
-// attempt doesn't slow the unit-test suite down. It returns a restore func.
-func setSelfCleanRetryDelayForTest(t *testing.T, d time.Duration) func() {
+// setSelfCleanPollTimingForTest overrides the package-level
+// selfCleanPollInterval and selfCleanPollMargin for the duration of a test
+// (mirrors pipeline_test.go's pattern for defaultTeardownTimeout), so
+// detachedDown's poll loop doesn't slow the unit-test suite down or force
+// tests to wait out the real deadline. It returns a restore func.
+func setSelfCleanPollTimingForTest(t *testing.T, interval, margin time.Duration) func() {
 	t.Helper()
-	orig := selfCleanRetryDelay
-	selfCleanRetryDelay = d
-	return func() { selfCleanRetryDelay = orig }
+	origInterval, origMargin := selfCleanPollInterval, selfCleanPollMargin
+	selfCleanPollInterval = interval
+	selfCleanPollMargin = margin
+	return func() {
+		selfCleanPollInterval = origInterval
+		selfCleanPollMargin = origMargin
+	}
 }
 
 func containsArg(args []string, want string) bool {
@@ -97,8 +130,8 @@ func containsArg(args []string, want string) bool {
 // --- 1.2 / 1.3 / 1.4: self-clean ordering (ORPHAN-GUARANTEE) ---
 
 func TestComposeProvider_CancelDuringUp_SelfCleans(t *testing.T) {
-	restoreRetryDelay := setSelfCleanRetryDelayForTest(t, time.Millisecond)
-	defer restoreRetryDelay()
+	restoreTiming := setSelfCleanPollTimingForTest(t, time.Millisecond, time.Second)
+	defer restoreTiming()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -112,7 +145,7 @@ func TestComposeProvider_CancelDuringUp_SelfCleans(t *testing.T) {
 		},
 	}
 
-	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", run: fr.run}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", run: fr.run, psRun: fr.ps}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- p.Setup(ctx) }()
@@ -129,25 +162,28 @@ func TestComposeProvider_CancelDuringUp_SelfCleans(t *testing.T) {
 		t.Fatal("Setup did not return after cancel")
 	}
 
-	// detachedDown retries once (selfCleanRetryDelay apart) to close the
-	// daemon-side straggler race documented on selfCleanRetryDelay -- so
-	// self-clean issues two down attempts, not one.
+	// The default fake ps reports zero containers immediately, so
+	// detachedDown's poll loop confirms cleanup after the very first down.
 	downCalls := fr.callsFor("down")
-	if len(downCalls) != 2 {
-		t.Fatalf("expected exactly 2 self-clean down calls (retry), got %d (%v)", len(downCalls), fr.allCalls())
+	if len(downCalls) != 1 {
+		t.Fatalf("expected exactly 1 self-clean down call (ps confirms empty immediately), got %d (%v)", len(downCalls), fr.allCalls())
+	}
+	psCalls := fr.callsFor("ps")
+	if len(psCalls) != 1 {
+		t.Fatalf("expected exactly 1 self-clean ps poll call, got %d (%v)", len(psCalls), fr.allCalls())
 	}
 }
 
 func TestComposeProvider_UpFailsMidFlight_SelfCleans(t *testing.T) {
-	restoreRetryDelay := setSelfCleanRetryDelayForTest(t, time.Millisecond)
-	defer restoreRetryDelay()
+	restoreTiming := setSelfCleanPollTimingForTest(t, time.Millisecond, time.Second)
+	defer restoreTiming()
 
 	fr := &fakeRunner{
 		onUp: func(ctx context.Context, args []string) error {
 			return errors.New("pull access denied")
 		},
 	}
-	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", run: fr.run}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", run: fr.run, psRun: fr.ps}
 
 	err := p.Setup(context.Background())
 	if err == nil {
@@ -155,8 +191,8 @@ func TestComposeProvider_UpFailsMidFlight_SelfCleans(t *testing.T) {
 	}
 
 	downCalls := fr.callsFor("down")
-	if len(downCalls) != 2 {
-		t.Fatalf("expected exactly 2 self-clean down calls (retry), got %d (%v)", len(downCalls), fr.allCalls())
+	if len(downCalls) != 1 {
+		t.Fatalf("expected exactly 1 self-clean down call (ps confirms empty immediately), got %d (%v)", len(downCalls), fr.allCalls())
 	}
 }
 
@@ -284,6 +320,153 @@ func TestComposeProvider_Setup_WithProject(t *testing.T) {
 	up := fr.callsFor("up")[0]
 	if !containsArg(up, "-p") || !containsArg(up, "myproj") {
 		t.Errorf("expected -p myproj in up argv, got %v", up)
+	}
+}
+
+// --- Resilience fixes: self-clean error surfacing, bounded polling,
+// default wait-timeout backstop ---
+
+// TestComposeProvider_SelfClean_DownFailure_SurfacesInSetupError proves
+// fix #1: a failing self-clean `down` must never be swallowed -- it must
+// be distinguishable in Setup's returned error from a plain clean failure.
+func TestComposeProvider_SelfClean_DownFailure_SurfacesInSetupError(t *testing.T) {
+	restoreTiming := setSelfCleanPollTimingForTest(t, time.Millisecond, 20*time.Millisecond)
+	defer restoreTiming()
+
+	fr := &fakeRunner{
+		onUp: func(ctx context.Context, args []string) error {
+			return errors.New("pull access denied")
+		},
+		onDown: errors.New("cannot connect to the Docker daemon"),
+		// ps always reports a straggler present -- down never confirmed
+		// clean, so the poll loop must eventually give up at the deadline.
+		onPs: func(callIndex int) ([]string, error) {
+			return []string{"deadbeef"}, nil
+		},
+	}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", DownTimeout: 5 * time.Millisecond, run: fr.run, psRun: fr.ps}
+
+	err := p.Setup(context.Background())
+	if err == nil {
+		t.Fatal("expected Setup to return an error when up fails")
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "self-clean") || !strings.Contains(lower, "leak") {
+		t.Fatalf("expected Setup's error to mention self-clean failure and possible leak, got: %v", err)
+	}
+	if !strings.Contains(lower, "cannot connect to the docker daemon") {
+		t.Fatalf("expected the underlying down error to be wrapped in, got: %v", err)
+	}
+}
+
+// TestComposeProvider_SelfClean_PollsUntilEmpty proves fix #2: detachedDown
+// re-issues `down` when `ps` still reports a straggler, and stops as soon
+// as `ps` reports zero containers, instead of a fixed attempt count.
+func TestComposeProvider_SelfClean_PollsUntilEmpty(t *testing.T) {
+	restoreTiming := setSelfCleanPollTimingForTest(t, time.Millisecond, 5*time.Second)
+	defer restoreTiming()
+
+	fr := &fakeRunner{
+		onUp: func(ctx context.Context, args []string) error {
+			return errors.New("pull access denied")
+		},
+		onPs: func(callIndex int) ([]string, error) {
+			if callIndex == 0 {
+				// A straggler landed after the first down.
+				return []string{"deadbeef"}, nil
+			}
+			return nil, nil
+		},
+	}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", run: fr.run, psRun: fr.ps}
+
+	if err := p.Setup(context.Background()); err == nil {
+		t.Fatal("expected Setup to return an error when up fails")
+	}
+
+	downCalls := fr.callsFor("down")
+	if len(downCalls) != 2 {
+		t.Fatalf("expected exactly 2 down calls (re-down on straggler, then stop), got %d (%v)", len(downCalls), fr.allCalls())
+	}
+	psCalls := fr.callsFor("ps")
+	if len(psCalls) != 2 {
+		t.Fatalf("expected exactly 2 ps polls, got %d (%v)", len(psCalls), fr.allCalls())
+	}
+	firstPs := psCalls[0]
+	if !containsArg(firstPs, "ps") || !containsArg(firstPs, "-a") || !containsArg(firstPs, "-q") {
+		t.Errorf("expected `ps -a -q` argv, got %v", firstPs)
+	}
+}
+
+// TestComposeProvider_SelfClean_DeadlineExceeded_ReturnsLeakError proves
+// that when containers never clear (ps always non-empty, down never
+// errors), detachedDown gives up at its deadline instead of polling
+// forever, and Setup surfaces a possible-leak error.
+func TestComposeProvider_SelfClean_DeadlineExceeded_ReturnsLeakError(t *testing.T) {
+	restoreTiming := setSelfCleanPollTimingForTest(t, time.Millisecond, 20*time.Millisecond)
+	defer restoreTiming()
+
+	fr := &fakeRunner{
+		onUp: func(ctx context.Context, args []string) error {
+			return errors.New("pull access denied")
+		},
+		onPs: func(callIndex int) ([]string, error) {
+			return []string{"deadbeef"}, nil
+		},
+	}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", DownTimeout: 5 * time.Millisecond, run: fr.run, psRun: fr.ps}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- p.Setup(context.Background()) }()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected Setup to return an error")
+		}
+		lower := strings.ToLower(err.Error())
+		if !strings.Contains(lower, "leak") && !strings.Contains(lower, "self-clean") {
+			t.Fatalf("expected error to mention self-clean/leak at deadline, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Setup did not return within the test deadline -- poll loop did not bound itself")
+	}
+}
+
+// TestComposeProvider_Setup_DefaultWaitTimeout_Applied proves fix #3: when
+// WaitTimeout is unset, Setup still bounds `up --wait` with a finite
+// default instead of leaving it unbounded.
+func TestComposeProvider_Setup_DefaultWaitTimeout_Applied(t *testing.T) {
+	fr := &fakeRunner{}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", run: fr.run}
+
+	if err := p.Setup(context.Background()); err != nil {
+		t.Fatalf("Setup() unexpected error: %v", err)
+	}
+
+	up := fr.callsFor("up")[0]
+	if !containsArg(up, "--wait-timeout") {
+		t.Fatalf("expected a default --wait-timeout to be applied, got %v", up)
+	}
+	want := strconv.Itoa(int(defaultWaitTimeout.Seconds()))
+	if !containsArg(up, want) {
+		t.Errorf("expected default --wait-timeout value %s, got %v", want, up)
+	}
+}
+
+// TestComposeProvider_Setup_CustomWaitTimeout_Preserved proves the default
+// backstop does not override an explicitly configured WaitTimeout.
+func TestComposeProvider_Setup_CustomWaitTimeout_Preserved(t *testing.T) {
+	fr := &fakeRunner{}
+	p := &ComposeProvider{NameStr: "db", ComposeFile: "docker-compose.yml", WaitTimeout: 5 * time.Second, run: fr.run}
+
+	if err := p.Setup(context.Background()); err != nil {
+		t.Fatalf("Setup() unexpected error: %v", err)
+	}
+
+	up := fr.callsFor("up")[0]
+	if !containsArg(up, "--wait-timeout") || !containsArg(up, "5") {
+		t.Errorf("expected custom --wait-timeout 5, got %v", up)
 	}
 }
 
