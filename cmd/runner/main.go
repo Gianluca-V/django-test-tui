@@ -13,6 +13,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/config"
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
 	"github.com/gianluca-v/django-test-tui/internal/environment"
+	"github.com/gianluca-v/django-test-tui/internal/orchestration"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
 	"github.com/gianluca-v/django-test-tui/internal/ui"
@@ -69,6 +70,18 @@ func (p projectDiscoverer) Discover() (discovery.Tree, error) {
 type projectRunner struct {
 	dir    string
 	holder *engineHolder
+
+	// envProfile is the non-interactive default among runner.yaml's named
+	// environment profiles (see resolveDefaultEnvProfile), resolved once at
+	// startup in main(). Its Providers (if any) drive Start's
+	// orchestration.Pipeline wiring; its Interpreter/SettingsModule fields
+	// are NOT used here -- those still come exclusively from the ui-passed
+	// profile argument (the existing interpreter/settings-module picker),
+	// keeping that resolution path byte-identical to before this change.
+	// Selecting AMONG multiple named profiles interactively is PR5 scope
+	// (the profile picker UI); PR4 only wires provider building + the
+	// pipeline non-interactively.
+	envProfile environment.Profile
 }
 
 // StartFallback starts a degraded (no live progress) fallback re-run for
@@ -130,22 +143,59 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
 		Invocation:      eng.Invocation(),
 	}
-	r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
+
+	providers, err := buildProviders(p.envProfile)
 	if err != nil {
 		extracted.Cleanup()
 		return nil, err
 	}
 
-	// The extracted shim must stay on disk for the whole subprocess
-	// lifetime; schedule cleanup once the run reaches its confirmed
-	// done-signal (see internal/runner.Run.Done -- both reader goroutines
-	// have exited by then, so nothing can still be importing the shim).
+	if len(providers) == 0 {
+		// Non-regression path (spec: "Unmodified behavior without
+		// providers/profiles"): no environment providers configured --
+		// spawn the test process directly, with zero pipeline overhead,
+		// exactly as before this change.
+		r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
+		if err != nil {
+			extracted.Cleanup()
+			return nil, err
+		}
+
+		// The extracted shim must stay on disk for the whole subprocess
+		// lifetime; schedule cleanup once the run reaches its confirmed
+		// done-signal (see internal/runner.Run.Done -- both reader
+		// goroutines have exited by then, so nothing can still be
+		// importing the shim).
+		go func() {
+			<-r.Done()
+			extracted.Cleanup()
+		}()
+
+		return r, nil
+	}
+
+	// One or more environment providers are configured: wrap runner.Spawn
+	// in an orchestration.Pipeline so setup runs before, and LIFO teardown
+	// after, the test process (design: "Async pipeline handle, not
+	// synchronous setup" -- the Pipeline's async Run satisfies
+	// ui.RunHandle from t=0, so cancel-during-setup works end to end).
+	pipeline := orchestration.Pipeline{
+		Providers: providers,
+		Spawn: func(ctx context.Context) (orchestration.InnerRunHandle, error) {
+			return runner.Spawn(ctx, interp.Path, root, cfg)
+		},
+	}
+	run := pipeline.Start(context.Background())
+
+	// Mirrors the direct-spawn path above: the extracted shim must outlive
+	// the whole pipeline (setup + run + teardown), so cleanup waits for the
+	// pipeline's own Done signal, not just the inner run's.
 	go func() {
-		<-r.Done()
+		<-run.Done()
 		extracted.Cleanup()
 	}()
 
-	return r, nil
+	return run, nil
 }
 
 func main() {
@@ -188,7 +238,23 @@ func main() {
 
 	holder, engineChoices := resolveEngineSelection(cwd, projectCfg.Project.Engine)
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder}).
+	// Named environment profiles (runner.yaml's environment.profiles, PR3
+	// schema) are resolved here, non-interactively: the profile picker UI
+	// (PR5) will replace resolveDefaultEnvProfile's first-profile fallback
+	// with an actual user selection when 2+ profiles are configured. Zero
+	// profiles resolves to the zero-value Profile -- no providers, no
+	// pipeline overhead (spec: profile-picker-ui, "No profiles
+	// configured"). A LoadProfiles failure (e.g. an unresolved provider
+	// reference) blocks launch, matching the existing "Invalid config
+	// blocks launch" contract for runner.yaml.
+	envProfiles, err := environment.LoadProfiles(projectCfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
+		os.Exit(1)
+	}
+	envProfile := resolveDefaultEnvProfile(envProfiles)
+
+	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder, envProfile: envProfile}).
 		WithStore(store).
 		WithEnvironment(projectEnvironmentResolver{dir: cwd}).
 		WithEngineChoices(engineChoices, holder)
