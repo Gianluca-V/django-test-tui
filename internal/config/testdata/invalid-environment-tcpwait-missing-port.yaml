@@ -1,0 +1,9 @@
+environment:
+  providers:
+    - name: wait-db
+      type: tcp_wait
+      host: "localhost"
+  profiles:
+    - name: dev
+      providers:
+        - wait-db

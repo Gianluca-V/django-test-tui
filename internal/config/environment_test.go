@@ -199,6 +199,166 @@ func TestParseProjectConfig_ValidComposeProfile(t *testing.T) {
 	}
 }
 
+// TestParseProjectConfig_ValidTCPWaitAndEnvProfile covers the additive
+// tcp_wait provider type and ProfileSpec.Env field (spec: config-schema,
+// "tcp_wait Provider Type", "Profile Env Field"): a profile combining a
+// compose provider, a tcp_wait provider, and a static Env entry parses and
+// validates successfully.
+func TestParseProjectConfig_ValidTCPWaitAndEnvProfile(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-environment-tcpwait-env.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if len(cfg.Environment.Providers) != 2 {
+		t.Fatalf("len(Environment.Providers) = %d, want 2", len(cfg.Environment.Providers))
+	}
+
+	wait := cfg.Environment.Providers[1]
+	if wait.Name != "wait-db" || wait.Type != "tcp_wait" {
+		t.Errorf("providers[1] = %+v, want name=wait-db type=tcp_wait", wait)
+	}
+	if wait.Host != "localhost" {
+		t.Errorf("Host = %q, want %q", wait.Host, "localhost")
+	}
+	if wait.Port != 5432 {
+		t.Errorf("Port = %d, want 5432", wait.Port)
+	}
+	if wait.WaitTimeout != "30s" {
+		t.Errorf("WaitTimeout = %q, want %q", wait.WaitTimeout, "30s")
+	}
+	if wait.Interval != "500ms" {
+		t.Errorf("Interval = %q, want %q", wait.Interval, "500ms")
+	}
+
+	if len(cfg.Environment.Profiles) != 1 {
+		t.Fatalf("len(Environment.Profiles) = %d, want 1", len(cfg.Environment.Profiles))
+	}
+	profile := cfg.Environment.Profiles[0]
+	if len(profile.Env) != 1 || profile.Env[0] != "DATABASE_URL=postgres://postgres:postgres@localhost:5432/testdb" {
+		t.Errorf("profile.Env = %v, want [DATABASE_URL=postgres://postgres:postgres@localhost:5432/testdb]", profile.Env)
+	}
+}
+
+// TestParseProjectConfig_ValidEnvironmentFull_ProfileEnvAbsentIsNil
+// triangulates the additive non-regression contract for ProfileSpec.Env:
+// a profile with no `env` key parses to a nil slice, not an empty one that
+// would flow through as a spurious (but harmless) merge.
+func TestParseProjectConfig_ValidEnvironmentFull_ProfileEnvAbsentIsNil(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-environment-full.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+	if cfg.Environment.Profiles[0].Env != nil {
+		t.Errorf("profile.Env = %v, want nil (absent env key)", cfg.Environment.Profiles[0].Env)
+	}
+}
+
+// TestParseProjectConfig_RejectsTCPWaitMissingPort proves tcp_wait requires
+// a positive port (spec: config-schema, "Missing port rejected").
+func TestParseProjectConfig_RejectsTCPWaitMissingPort(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-environment-tcpwait-missing-port.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want error for missing tcp_wait port")
+	}
+	if !strings.Contains(err.Error(), "port") {
+		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+}
+
+// TestParseProjectConfig_RejectsTCPWaitMissingHost proves tcp_wait requires
+// a non-blank host.
+func TestParseProjectConfig_RejectsTCPWaitMissingHost(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-environment-tcpwait-missing-host.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want error for missing tcp_wait host")
+	}
+	if !strings.Contains(err.Error(), "host") {
+		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+}
+
+// TestParseProjectConfig_RejectsTCPWaitBadInterval proves a malformed
+// interval duration is rejected.
+func TestParseProjectConfig_RejectsTCPWaitBadInterval(t *testing.T) {
+	_, err := ParseProjectConfig(readTestdata(t, "invalid-environment-tcpwait-bad-interval.yaml"))
+	if err == nil {
+		t.Fatal("ParseProjectConfig() error = nil, want error for unparseable tcp_wait interval")
+	}
+	if !strings.Contains(err.Error(), "interval") {
+		t.Errorf("error = %v, want it to name the offending field", err)
+	}
+}
+
+// TestProviderSpec_Validate_TCPWait table-drives ProviderSpec.Validate's
+// tcp_wait-specific rules (spec: config-schema, "tcp_wait Provider Type"):
+// host and a positive port are required, and interval must be a
+// well-formed duration when set.
+func TestProviderSpec_Validate_TCPWait(t *testing.T) {
+	tests := []struct {
+		name    string
+		spec    ProviderSpec
+		wantErr bool
+		errSub  string
+	}{
+		{
+			name: "valid minimal tcp_wait",
+			spec: ProviderSpec{Name: "wait-db", Type: "tcp_wait", Host: "localhost", Port: 5432},
+		},
+		{
+			name: "valid full tcp_wait",
+			spec: ProviderSpec{Name: "wait-db", Type: "tcp_wait", Host: "localhost", Port: 5432, WaitTimeout: "30s", Interval: "500ms"},
+		},
+		{
+			name:    "missing host",
+			spec:    ProviderSpec{Name: "wait-db", Type: "tcp_wait", Port: 5432},
+			wantErr: true,
+			errSub:  "host",
+		},
+		{
+			name:    "missing port",
+			spec:    ProviderSpec{Name: "wait-db", Type: "tcp_wait", Host: "localhost"},
+			wantErr: true,
+			errSub:  "port",
+		},
+		{
+			name:    "zero port",
+			spec:    ProviderSpec{Name: "wait-db", Type: "tcp_wait", Host: "localhost", Port: 0},
+			wantErr: true,
+			errSub:  "port",
+		},
+		{
+			name:    "negative port",
+			spec:    ProviderSpec{Name: "wait-db", Type: "tcp_wait", Host: "localhost", Port: -1},
+			wantErr: true,
+			errSub:  "port",
+		},
+		{
+			name:    "bad interval",
+			spec:    ProviderSpec{Name: "wait-db", Type: "tcp_wait", Host: "localhost", Port: 5432, Interval: "not-a-duration"},
+			wantErr: true,
+			errSub:  "interval",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.spec.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Validate() error = nil, want error")
+				}
+				if !strings.Contains(err.Error(), tt.errSub) {
+					t.Errorf("error = %v, want it to mention %q", err, tt.errSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() error = %v, want nil", err)
+			}
+		})
+	}
+}
+
 // TestProviderSpec_Validate_Compose table-drives ProviderSpec.Validate's
 // compose-specific rules (spec: config-schema): compose_file is required,
 // and wait_timeout/down_timeout must be well-formed durations when set.

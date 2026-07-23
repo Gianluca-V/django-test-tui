@@ -45,6 +45,13 @@ type ProfileSpec struct {
 	// runs in this order; teardown runs LIFO (spec: orchestration-
 	// pipeline, "Ordered setup, reverse teardown").
 	Providers []string `yaml:"providers,omitempty"`
+
+	// Env is static "KEY=VALUE" environment overrides merged into the test
+	// run's process environment (spec: env-injection, "Static Profile Env
+	// Injection"). Absent/empty is valid and preserves current (pre-3c)
+	// behavior -- see cmd/runner's buildBaseEnv for the merge precedence
+	// (os.Environ < Env < the settings_module field).
+	Env []string `yaml:"env,omitempty"`
 }
 
 // ProviderSpec is one named runner.yaml provider definition -- the
@@ -113,16 +120,31 @@ type ProviderSpec struct {
 	// orchestration.ComposeProvider's own default. Ignored for
 	// non-"compose" types.
 	DownTimeout string `yaml:"down_timeout,omitempty"`
+
+	// Host is the TCP host dialed by type: "tcp_wait". Required (non-blank)
+	// for that type; ignored for other types.
+	Host string `yaml:"host,omitempty"`
+
+	// Port is the TCP port dialed by type: "tcp_wait". Required (> 0) for
+	// that type; ignored for other types.
+	Port int `yaml:"port,omitempty"`
+
+	// Interval bounds the delay between dial retries for type: "tcp_wait",
+	// as a time.ParseDuration string (e.g. "500ms"). Empty uses
+	// orchestration.TCPWaitProvider's own default. Ignored for other
+	// types.
+	Interval string `yaml:"interval,omitempty"`
 }
 
 // validProviderTypes enumerates the only Type values ProviderSpec.Validate
 // accepts, mirroring the orchestration package's concrete Provider
 // implementations (NoopProvider, CommandProvider, ScriptProvider).
 var validProviderTypes = map[string]bool{
-	"noop":    true,
-	"command": true,
-	"script":  true,
-	"compose": true,
+	"noop":     true,
+	"command":  true,
+	"script":   true,
+	"compose":  true,
+	"tcp_wait": true,
 }
 
 // validScriptKinds enumerates the only Kind values accepted for a
@@ -146,7 +168,7 @@ func (p ProviderSpec) Validate() error {
 		return fmt.Errorf("config: environment.providers: name must not be blank")
 	}
 	if !validProviderTypes[p.Type] {
-		return fmt.Errorf("config: environment.providers[%s].type must be one of \"noop\", \"command\", \"script\", \"compose\", got %q", p.Name, p.Type)
+		return fmt.Errorf("config: environment.providers[%s].type must be one of \"noop\", \"command\", \"script\", \"compose\", \"tcp_wait\", got %q", p.Name, p.Type)
 	}
 	if (p.Type == "command" || p.Type == "script") && p.Setup == "" {
 		return fmt.Errorf("config: environment.providers[%s].setup must not be blank for type %q", p.Name, p.Type)
@@ -156,6 +178,19 @@ func (p ProviderSpec) Validate() error {
 	}
 	if p.Type == "compose" && p.ComposeFile == "" {
 		return fmt.Errorf("config: environment.providers[%s].compose_file must not be blank for type %q", p.Name, p.Type)
+	}
+	if p.Type == "tcp_wait" {
+		if p.Host == "" {
+			return fmt.Errorf("config: environment.providers[%s].host must not be blank for type %q", p.Name, p.Type)
+		}
+		if p.Port <= 0 {
+			return fmt.Errorf("config: environment.providers[%s].port must be a positive integer for type %q, got %d", p.Name, p.Type, p.Port)
+		}
+	}
+	if p.Interval != "" {
+		if _, err := time.ParseDuration(p.Interval); err != nil {
+			return fmt.Errorf("config: environment.providers[%s].interval must be a valid duration (e.g. \"500ms\"), got %q: %w", p.Name, p.Interval, err)
+		}
 	}
 	if p.Timeout != "" {
 		if _, err := time.ParseDuration(p.Timeout); err != nil {
