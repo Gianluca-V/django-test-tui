@@ -19,6 +19,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/ui/enginepicker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/history"
+	"github.com/gianluca-v/django-test-tui/internal/ui/installconfirm"
 	"github.com/gianluca-v/django-test-tui/internal/ui/picker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/profilepicker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
@@ -69,6 +70,17 @@ const (
 	// only once both pickers (whichever apply) have resolved does
 	// Discovery run.
 	ScreenProfilePicker
+	// ScreenDBInstallConfirm is reached only via a non-empty
+	// WithDBInstallPrompt command (the composition root detected the
+	// profile's DB absent AND environment.install.enabled, spec:
+	// guided-db-install/Guided Install Prompt) -- like ScreenEnginePicker
+	// and ScreenProfilePicker, it is a blocking modal shown BEFORE
+	// Discovery ever runs, deliberately NOT part of the tab-cycle order
+	// below or the tab bar. It resolves LAST among the three modals (after
+	// any pending engine and/or profile pick, see WithDBInstallPrompt's
+	// screen-priority guard) -- only once every pending pick has landed
+	// does Discovery run.
+	ScreenDBInstallConfirm
 )
 
 // next cycles forward: discovery -> environment -> run -> verbose ->
@@ -123,6 +135,8 @@ func (s Screen) label() string {
 		return "Engine"
 	case ScreenProfilePicker:
 		return "Profile"
+	case ScreenDBInstallConfirm:
+		return "DB Install"
 	default:
 		return "?"
 	}
@@ -269,6 +283,18 @@ type Model struct {
 	envProfileSelector     EnvironmentProfileSelector
 	showProfilePicker      bool
 
+	// dbInstallScreen is the guided-DB-install confirm screen's sub-model
+	// (see internal/ui/installconfirm), active only when the composition
+	// root's detection found the profile's declared DB absent AND
+	// environment.install.enabled is set (spec: guided-db-install/Guided
+	// Install Prompt) -- see WithDBInstallPrompt. showDBInstallPrompt
+	// tracks whether it still needs to resolve, mirroring
+	// showProfilePicker's own role: a pending engine and/or profile pick
+	// takes screen priority over this one (see WithDBInstallPrompt), and
+	// this flag is what routes back to it once those land.
+	dbInstallScreen     installconfirm.Model
+	showDBInstallPrompt bool
+
 	width, height int
 }
 
@@ -391,6 +417,35 @@ func (m Model) WithEnvironmentProfiles(profiles []environment.Profile, selector 
 	return m
 }
 
+// WithDBInstallPrompt returns m configured to show the guided-DB-install
+// confirm screen before discovery ever runs (spec: guided-db-install/
+// Guided Install Prompt) -- an empty command leaves m unchanged (the
+// default: discovery runs immediately in Init, no prompt, matching spec:
+// "Flag off -- no prompt" and "DB present -- no prompt"). cmd/runner
+// computes command by combining environment.install.enabled, the resolved
+// profile's tcp_wait target, and internal/dbinstall.Detect/Command --
+// internal/ui never imports internal/dbinstall itself, it only ever
+// receives the already-resolved display string (a plain value, not a
+// selector interface, since resolving this screen mutates no
+// composition-root state).
+//
+// If a genuine engine coexistence or a 2+ profile pick is ALSO pending
+// (m.screen is already ScreenEnginePicker or ScreenProfilePicker), that
+// screen keeps priority -- showDBInstallPrompt is still recorded, so the
+// engineSelectedMsg/profileSelectedMsg handlers route to this screen once
+// their own pick lands, instead of running discovery immediately.
+func (m Model) WithDBInstallPrompt(command string) Model {
+	if command == "" {
+		return m
+	}
+	m.dbInstallScreen = installconfirm.New(command)
+	m.showDBInstallPrompt = true
+	if m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker {
+		m.screen = ScreenDBInstallConfirm
+	}
+	return m
+}
+
 // withClock is test-only (unexported): overrides the wall clock used to
 // stamp a persisted run's started_at/duration, so tests can inject a
 // fixed/stepped fake instead of depending on real time.Now.
@@ -415,13 +470,15 @@ func (m Model) now() time.Time {
 // history loading does real SQLite I/O.
 func (m Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
-	// The engine-picker screen (WithEngineChoices) and the profile-picker
-	// screen (WithEnvironmentProfiles) must both resolve before Discovery
-	// ever runs -- see spec: engine-selection, "Coexistence prompt", and
-	// profile-picker-ui, "Multiple profiles prompt selection". discoverCmd
-	// fires once every pending pick has landed, via the engineSelectedMsg/
-	// profileSelectedMsg handlers in Update.
-	if m.discoverer != nil && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker {
+	// The engine-picker screen (WithEngineChoices), the profile-picker
+	// screen (WithEnvironmentProfiles), and the DB-install confirm screen
+	// (WithDBInstallPrompt) must all resolve before Discovery ever runs --
+	// see spec: engine-selection, "Coexistence prompt"; profile-picker-ui,
+	// "Multiple profiles prompt selection"; guided-db-install/Guided
+	// Install Prompt. discoverCmd fires once every pending pick has
+	// landed, via the engineSelectedMsg/profileSelectedMsg handlers and
+	// the ScreenDBInstallConfirm routing below in Update.
+	if m.discoverer != nil && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && m.screen != ScreenDBInstallConfirm {
 		cmds = append(cmds, discoverCmd(m.discoverer))
 	}
 	if m.store != nil {
@@ -569,6 +626,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.screen = ScreenProfilePicker
 			return m, nil
 		}
+		if m.showDBInstallPrompt {
+			// A DB-install confirm is still pending -- route to it instead
+			// of running discovery yet (see WithDBInstallPrompt's screen
+			// priority note).
+			m.screen = ScreenDBInstallConfirm
+			return m, nil
+		}
 		return m, discoverCmd(m.discoverer)
 
 	// profileSelectedMsg is produced by selectProfileCmd once the user's
@@ -582,6 +646,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.discoveryState = discoveryError
 			m.discoveryErr = msg.err
+			return m, nil
+		}
+		if m.showDBInstallPrompt {
+			// A DB-install confirm is still pending -- route to it instead
+			// of running discovery yet (see WithDBInstallPrompt's screen
+			// priority note).
+			m.screen = ScreenDBInstallConfirm
 			return m, nil
 		}
 		return m, discoverCmd(m.discoverer)
@@ -712,10 +783,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Help):
 			m.help.ShowAll = !m.help.ShowAll
 			return m, nil
-		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && key.Matches(msg, m.keys.NextScreen):
+		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && m.screen != ScreenDBInstallConfirm && key.Matches(msg, m.keys.NextScreen):
 			m.screen = m.screen.next()
 			return m, nil
-		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && key.Matches(msg, m.keys.PrevScreen):
+		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && m.screen != ScreenDBInstallConfirm && key.Matches(msg, m.keys.PrevScreen):
 			m.screen = m.screen.prev()
 			return m, nil
 		case key.Matches(msg, m.keys.RunSelected):
@@ -761,6 +832,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.envProfilePickerScreen, cmd = m.envProfilePickerScreen.Update(msg)
 			if choice, ok := m.envProfilePickerScreen.Confirmed(); ok {
 				return m.confirmProfileChoice(choice)
+			}
+			return m, cmd
+		case ScreenDBInstallConfirm:
+			var cmd tea.Cmd
+			m.dbInstallScreen, cmd = m.dbInstallScreen.Update(msg)
+			if confirmed, ok := m.dbInstallScreen.Resolved(); ok {
+				return m.resolveDBInstallPrompt(confirmed)
 			}
 			return m, cmd
 		case ScreenDiscovery:
@@ -854,6 +932,25 @@ func (m Model) confirmProfileChoice(choice string) (tea.Model, tea.Cmd) {
 	m.showProfilePicker = false
 	m.screen = ScreenDiscovery
 	return m, selectProfileCmd(m.envProfileSelector, choice)
+}
+
+// resolveDBInstallPrompt reacts to the DB-install confirm screen resolving
+// (spec: guided-db-install/Guided Install Prompt): confirmed=true switches
+// to Discovery immediately and dispatches discoverCmd, exactly mirroring
+// confirmEngineChoice/confirmProfileChoice -- there is no selector to
+// invoke first (this screen mutates no composition-root state, see
+// WithDBInstallPrompt's own doc comment). confirmed=false (the user
+// declined) is the graceful-abort path (spec: "User declines -- graceful
+// abort"): the screen stays on ScreenDBInstallConfirm showing
+// installconfirm.Model's own aborted message, and discovery never runs --
+// the user can still quit via ctrl+c/q.
+func (m Model) resolveDBInstallPrompt(confirmed bool) (tea.Model, tea.Cmd) {
+	m.showDBInstallPrompt = false
+	if !confirmed {
+		return m, nil
+	}
+	m.screen = ScreenDiscovery
+	return m, discoverCmd(m.discoverer)
 }
 
 // openDetailFromRunScreen opens the verbose detail pane for the run
@@ -998,6 +1095,8 @@ func (m Model) screenBody() string {
 		return m.enginePickerScreen.View()
 	case ScreenProfilePicker:
 		return m.envProfilePickerScreen.View()
+	case ScreenDBInstallConfirm:
+		return m.dbInstallScreen.View()
 	default:
 		return ""
 	}
