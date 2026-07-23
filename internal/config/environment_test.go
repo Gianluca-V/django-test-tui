@@ -423,3 +423,103 @@ func TestProviderSpec_Validate_Compose(t *testing.T) {
 		})
 	}
 }
+
+// TestParseProjectConfig_ValidEnvironmentInstall covers the additive
+// environment.install schema (spec: config-schema/Guided-Install Config):
+// enabled + engine parse into EnvironmentConfig.Install.
+func TestParseProjectConfig_ValidEnvironmentInstall(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-environment-install.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+
+	if !cfg.Environment.Install.Enabled {
+		t.Error("Environment.Install.Enabled = false, want true")
+	}
+	if cfg.Environment.Install.Engine != "postgres" {
+		t.Errorf("Environment.Install.Engine = %q, want %q", cfg.Environment.Install.Engine, "postgres")
+	}
+}
+
+// TestParseProjectConfig_AbsentInstallBlock_DefaultsDisabled is the
+// backward-compatibility guard (spec: config-schema/Guided-Install Config,
+// "Backward compatibility"): a runner.yaml with no environment.install
+// block at all must parse to the zero value -- Enabled=false, no prompts,
+// identical to pre-3c-2 behavior.
+func TestParseProjectConfig_AbsentInstallBlock_DefaultsDisabled(t *testing.T) {
+	cfg, err := ParseProjectConfig(readTestdata(t, "valid-environment-full.yaml"))
+	if err != nil {
+		t.Fatalf("ParseProjectConfig() error = %v", err)
+	}
+
+	if cfg.Environment.Install.Enabled {
+		t.Error("Environment.Install.Enabled = true with no install block present, want false (default disabled)")
+	}
+	if cfg.Environment.Install.Engine != "" {
+		t.Errorf("Environment.Install.Engine = %q with no install block present, want empty", cfg.Environment.Install.Engine)
+	}
+}
+
+// TestEnvironmentConfig_Validate_Install covers InstallConfig's own
+// validation invariants, invoked through EnvironmentConfig.Validate: a
+// disabled (or absent) block is always valid regardless of Engine content;
+// an enabled block requires a known Engine value.
+func TestEnvironmentConfig_Validate_Install(t *testing.T) {
+	tests := []struct {
+		name    string
+		install InstallConfig
+		wantErr bool
+		errSub  string
+	}{
+		{name: "disabled zero value is valid", install: InstallConfig{}, wantErr: false},
+		{name: "enabled postgres is valid", install: InstallConfig{Enabled: true, Engine: "postgres"}, wantErr: false},
+		{name: "enabled mysql is valid", install: InstallConfig{Enabled: true, Engine: "mysql"}, wantErr: false},
+		{name: "enabled with blank engine rejected", install: InstallConfig{Enabled: true, Engine: ""}, wantErr: true, errSub: "engine"},
+		{name: "enabled with unknown engine rejected", install: InstallConfig{Enabled: true, Engine: "sqlite"}, wantErr: true, errSub: "engine"},
+		{name: "disabled with unknown engine is still valid (ignored)", install: InstallConfig{Enabled: false, Engine: "sqlite"}, wantErr: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := EnvironmentConfig{Install: tt.install}
+			err := cfg.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Validate() error = nil, want error")
+				}
+				if !strings.Contains(err.Error(), tt.errSub) {
+					t.Errorf("error = %v, want it to mention %q", err, tt.errSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() error = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestParseProjectConfig_InvalidEnvironmentInstall_BadOrMissingEngine
+// covers ParseProjectConfig's strict-validation-on-load path (spec:
+// config-schema, "Strict validation") for the install block specifically.
+func TestParseProjectConfig_InvalidEnvironmentInstall_BadOrMissingEngine(t *testing.T) {
+	tests := []struct {
+		name    string
+		fixture string
+	}{
+		{name: "unknown engine", fixture: "invalid-environment-install-bad-engine.yaml"},
+		{name: "missing engine while enabled", fixture: "invalid-environment-install-missing-engine.yaml"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseProjectConfig(readTestdata(t, tt.fixture))
+			if err == nil {
+				t.Fatal("ParseProjectConfig() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "engine") {
+				t.Errorf("error = %v, want it to mention %q", err, "engine")
+			}
+		})
+	}
+}

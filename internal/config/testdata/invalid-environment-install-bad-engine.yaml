@@ -1,0 +1,6 @@
+project:
+  path: "."
+environment:
+  install:
+    enabled: true
+    engine: "sqlite"

@@ -22,6 +22,59 @@ type EnvironmentConfig struct {
 	// slice; every name a profile references must exist here
 	// (referential integrity, checked by EnvironmentConfig.Validate).
 	Providers []ProviderSpec `yaml:"providers,omitempty"`
+
+	// Install configures the guided local-DB-install pre-flight (spec:
+	// guided-db-install; design: "guided-db-install -- pre-flight, not a
+	// provider"). The zero value (the "install" key absent from
+	// runner.yaml) is valid and disables all detection/prompting --
+	// identical to pre-3c-2 behavior (spec: config-schema/Guided-Install
+	// Config, "Backward compatibility").
+	Install InstallConfig `yaml:"install,omitempty"`
+}
+
+// InstallConfig is the guided-install pre-flight's config block (spec:
+// config-schema/Guided-Install Config). It carries only the flag and the
+// target DB engine -- the host/port to probe for availability are read
+// from the resolved profile's own "tcp_wait" provider (if any, see
+// cmd/runner's resolveDBInstallCommand), so this block never duplicates
+// connection details already declared elsewhere in runner.yaml.
+type InstallConfig struct {
+	// Enabled turns on DB-availability detection and the guided-install
+	// confirm prompt. Default false -- no detection, no prompt, unchanged
+	// flow (security: opt-in only, see internal/dbinstall's package doc
+	// comment).
+	Enabled bool `yaml:"enabled,omitempty"`
+
+	// Engine selects the DB engine whose per-OS install command is shown
+	// (see internal/dbinstall.Engine -- currently "postgres" or "mysql").
+	// Required (must be a known engine) when Enabled is true; ignored
+	// when Enabled is false.
+	Engine string `yaml:"engine,omitempty"`
+}
+
+// validInstallEngines enumerates the only Engine values InstallConfig.
+// Validate accepts, mirroring internal/dbinstall.Engine's constants
+// (EnginePostgres, EngineMySQL). Kept as a local string set (rather than
+// importing internal/dbinstall) so internal/config's schema validation
+// stays self-contained, matching validProviderTypes/validScriptKinds'
+// own local-set convention above.
+var validInstallEngines = map[string]bool{
+	"postgres": true,
+	"mysql":    true,
+}
+
+// Validate checks InstallConfig's own invariants: a disabled (or
+// zero-value/absent) block is always valid, regardless of Engine content
+// -- Engine is simply ignored when Enabled is false. An enabled block
+// requires Engine to be one of the known internal/dbinstall engines.
+func (i InstallConfig) Validate() error {
+	if !i.Enabled {
+		return nil
+	}
+	if !validInstallEngines[i.Engine] {
+		return fmt.Errorf("config: environment.install.engine must be one of \"postgres\", \"mysql\" when environment.install.enabled is true, got %q", i.Engine)
+	}
+	return nil
 }
 
 // ProfileSpec is one named runner.yaml environment profile (spec:
@@ -246,6 +299,10 @@ func (e EnvironmentConfig) Validate() error {
 				return fmt.Errorf("config: environment.profiles[%s]: references unknown provider %q", prof.Name, ref)
 			}
 		}
+	}
+
+	if err := e.Install.Validate(); err != nil {
+		return err
 	}
 
 	return nil
