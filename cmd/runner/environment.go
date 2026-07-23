@@ -51,19 +51,40 @@ func resolveRunInterpreter(resolver environment.Resolver, profile environment.Pr
 	return interps[0], nil
 }
 
-// buildBaseEnv returns base with any existing DJANGO_SETTINGS_MODULE entry
-// replaced by settingsModule, or appended if absent. An empty
-// settingsModule (no explicit picker selection) returns base unchanged --
-// DJANGO_SETTINGS_MODULE then continues to pass through from the invoking
-// environment untouched, exactly as it did before Phase 3 (see
+// buildBaseEnv merges base (os.Environ()) with profileEnv (a named
+// runner.yaml environment profile's static Env entries, see
+// environment.Profile.Env), then returns the result with any existing
+// DJANGO_SETTINGS_MODULE entry replaced by settingsModule, or appended if
+// absent (spec: env-injection, "Env Precedence Rules").
+//
+// Precedence (last-wins, matching os/exec's own last-wins env lookup
+// behavior -- see internal/orchestration/command.go's buildEnv doc
+// comment): os.Environ < profileEnv < the settingsModule field. profileEnv
+// is appended after base, so a key it also sets wins over base's own value.
+// settingsModule is more specific than a raw Env entry (it is the
+// dedicated, runner-managed field), so any DJANGO_SETTINGS_MODULE entry
+// profileEnv itself carries is always stripped and replaced by
+// settingsModule's own value when settingsModule is non-empty.
+//
+// A nil/empty profileEnv AND an empty settingsModule (no explicit picker
+// selection, no profile Env) return base completely unchanged -- byte-
+// identical to the pre-3c 2-arg behavior (spec: env-injection,
+// "Non-regression -- empty Env is byte-identical"; see
 // runner.Config.Env's own doc comment).
-func buildBaseEnv(base []string, settingsModule string) []string {
-	if settingsModule == "" {
-		return base
+func buildBaseEnv(base, profileEnv []string, settingsModule string) []string {
+	merged := base
+	if len(profileEnv) > 0 {
+		merged = make([]string, 0, len(base)+len(profileEnv))
+		merged = append(merged, base...)
+		merged = append(merged, profileEnv...)
 	}
 
-	out := make([]string, 0, len(base)+1)
-	for _, kv := range base {
+	if settingsModule == "" {
+		return merged
+	}
+
+	out := make([]string, 0, len(merged)+1)
+	for _, kv := range merged {
 		if strings.HasPrefix(kv, "DJANGO_SETTINGS_MODULE=") {
 			continue
 		}

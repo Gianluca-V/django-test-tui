@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/gianluca-v/django-test-tui/internal/environment"
@@ -133,15 +134,15 @@ func TestResolveRunInterpreter_PropagatesDetectError(t *testing.T) {
 
 func TestBuildBaseEnv_NoSettingsModule_ReturnsEnvUnchanged(t *testing.T) {
 	base := []string{"PATH=/bin", "DJANGO_SETTINGS_MODULE=existing.settings"}
-	got := buildBaseEnv(base, "")
+	got := buildBaseEnv(base, nil, "")
 	if !reflect.DeepEqual(got, base) {
-		t.Fatalf("buildBaseEnv(base, \"\") = %v, want base unchanged: %v", got, base)
+		t.Fatalf("buildBaseEnv(base, nil, \"\") = %v, want base unchanged: %v", got, base)
 	}
 }
 
 func TestBuildBaseEnv_WithSettingsModule_OverridesExistingValue(t *testing.T) {
 	base := []string{"PATH=/bin", "DJANGO_SETTINGS_MODULE=existing.settings", "OTHER=1"}
-	got := buildBaseEnv(base, "override.settings")
+	got := buildBaseEnv(base, nil, "override.settings")
 
 	want := []string{"PATH=/bin", "OTHER=1", "DJANGO_SETTINGS_MODULE=override.settings"}
 	if !reflect.DeepEqual(got, want) {
@@ -151,10 +152,121 @@ func TestBuildBaseEnv_WithSettingsModule_OverridesExistingValue(t *testing.T) {
 
 func TestBuildBaseEnv_WithSettingsModule_AppendsWhenAbsent(t *testing.T) {
 	base := []string{"PATH=/bin"}
-	got := buildBaseEnv(base, "picked.settings")
+	got := buildBaseEnv(base, nil, "picked.settings")
 
 	want := []string{"PATH=/bin", "DJANGO_SETTINGS_MODULE=picked.settings"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildBaseEnv() = %v, want %v", got, want)
 	}
+}
+
+// TestBuildBaseEnv_EmptyProfileEnv_NonRegression_ByteIdenticalToPre3c is the
+// hard non-regression proof for the 3-arg buildBaseEnv signature (spec:
+// env-injection, "Non-regression -- empty Env is byte-identical"): with a
+// nil/empty profileEnv, output must equal exactly what the old 2-arg
+// formula (base with any existing DJANGO_SETTINGS_MODULE replaced/appended)
+// would have produced, for both an empty and a set settingsModule.
+func TestBuildBaseEnv_EmptyProfileEnv_NonRegression_ByteIdenticalToPre3c(t *testing.T) {
+	tests := []struct {
+		name           string
+		base           []string
+		settingsModule string
+	}{
+		{"no settings module", []string{"PATH=/bin", "OTHER=1"}, ""},
+		{"settings module overrides existing", []string{"PATH=/bin", "DJANGO_SETTINGS_MODULE=existing.settings", "OTHER=1"}, "override.settings"},
+		{"settings module appended when absent", []string{"PATH=/bin"}, "picked.settings"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// preThreeCFormula reproduces the exact pre-3c 2-arg buildBaseEnv
+			// body, independent of the 3-arg implementation under test.
+			preThreeCFormula := func(base []string, settingsModule string) []string {
+				if settingsModule == "" {
+					return base
+				}
+				out := make([]string, 0, len(base)+1)
+				for _, kv := range base {
+					if strings.HasPrefix(kv, "DJANGO_SETTINGS_MODULE=") {
+						continue
+					}
+					out = append(out, kv)
+				}
+				return append(out, "DJANGO_SETTINGS_MODULE="+settingsModule)
+			}
+
+			want := preThreeCFormula(tt.base, tt.settingsModule)
+			got := buildBaseEnv(tt.base, nil, tt.settingsModule)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("buildBaseEnv(base, nil, %q) = %v, want byte-identical to pre-3c formula %v", tt.settingsModule, got, want)
+			}
+
+			// Also prove an explicitly empty (non-nil) profileEnv is
+			// equivalent to nil -- both mean "no additive entries".
+			gotEmpty := buildBaseEnv(tt.base, []string{}, tt.settingsModule)
+			if !reflect.DeepEqual(gotEmpty, want) {
+				t.Fatalf("buildBaseEnv(base, []string{}, %q) = %v, want byte-identical to pre-3c formula %v", tt.settingsModule, gotEmpty, want)
+			}
+		})
+	}
+}
+
+// TestBuildBaseEnv_ProfileEnvOverridesOSEnviron proves the env-injection
+// precedence rule (spec: env-injection, "Profile Env overrides inherited
+// os.Environ"): when base (os.Environ()) already defines a key the profile
+// also sets, the profile's value must win.
+func TestBuildBaseEnv_ProfileEnvOverridesOSEnviron(t *testing.T) {
+	base := []string{"PATH=/bin", "DATABASE_URL=os-value"}
+	profileEnv := []string{"DATABASE_URL=profile-value"}
+
+	got := buildBaseEnv(base, profileEnv, "")
+
+	// last-wins (matches os/exec's own env lookup semantics, see
+	// internal/orchestration/command.go's buildEnv doc comment): the last
+	// DATABASE_URL entry in the resulting slice must be the profile's.
+	last := lastValueFor(t, got, "DATABASE_URL")
+	if last != "profile-value" {
+		t.Fatalf("last DATABASE_URL entry = %q, want %q (profile Env must override os.Environ)", last, "profile-value")
+	}
+}
+
+// TestBuildBaseEnv_SettingsModuleFieldWinsOverConflictingEnvEntry proves the
+// second precedence rule (spec: env-injection, "DJANGO_SETTINGS_MODULE is
+// not silently clobbered"): a profile Env entry named
+// DJANGO_SETTINGS_MODULE must lose to the dedicated SettingsModule-derived
+// field.
+func TestBuildBaseEnv_SettingsModuleFieldWinsOverConflictingEnvEntry(t *testing.T) {
+	base := []string{"PATH=/bin"}
+	profileEnv := []string{"DJANGO_SETTINGS_MODULE=from-env-map"}
+
+	got := buildBaseEnv(base, profileEnv, "from-field.settings")
+
+	var matches []string
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "DJANGO_SETTINGS_MODULE=") {
+			matches = append(matches, kv)
+		}
+	}
+	if len(matches) != 1 || matches[0] != "DJANGO_SETTINGS_MODULE=from-field.settings" {
+		t.Fatalf("DJANGO_SETTINGS_MODULE entries = %v, want exactly [DJANGO_SETTINGS_MODULE=from-field.settings] (field wins over conflicting Env entry)", matches)
+	}
+}
+
+// lastValueFor returns the value of the last "key=value" entry in env whose
+// key matches, or fails the test if none is found.
+func lastValueFor(t *testing.T, env []string, key string) string {
+	t.Helper()
+	prefix := key + "="
+	var last string
+	found := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			last = strings.TrimPrefix(kv, prefix)
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no %s entry found in %v", key, env)
+	}
+	return last
 }
