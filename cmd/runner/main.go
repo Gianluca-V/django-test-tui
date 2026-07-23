@@ -74,13 +74,18 @@ type projectRunner struct {
 	// envProfile is the non-interactive default among runner.yaml's named
 	// environment profiles (see resolveDefaultEnvProfile), resolved once at
 	// startup in main(). Its Providers (if any) drive Start's
-	// orchestration.Pipeline wiring; its Interpreter/SettingsModule fields
-	// are NOT used here -- those still come exclusively from the ui-passed
-	// profile argument (the existing interpreter/settings-module picker),
-	// keeping that resolution path byte-identical to before this change.
-	// Selecting AMONG multiple named profiles interactively was PR4's
-	// deferred scope -- envProfileHolder (below) now carries that
-	// interactive resolution (PR5's profile picker).
+	// orchestration.Pipeline wiring, and (as of 3c) its Env is what both
+	// Start and StartFallback inject into BaseEnv (see buildBaseEnv) --
+	// DATABASE_URL and friends logically pair with the container/service
+	// THIS profile's providers start, not with whatever profile the
+	// interpreter/settings-module picker happens to have selected. Its
+	// Interpreter/SettingsModule fields are NOT used here -- those still
+	// come exclusively from the ui-passed profile argument (the existing
+	// interpreter/settings-module picker), keeping that resolution path
+	// byte-identical to before this change. Selecting AMONG multiple named
+	// profiles interactively was PR4's deferred scope -- envProfileHolder
+	// (below) now carries that interactive resolution (PR5's profile
+	// picker).
 	envProfile environment.Profile
 
 	// envProfileHolder, when non-nil, is the mutable slot the profile-
@@ -132,7 +137,7 @@ func (p projectRunner) StartFallback(selection []string, profile environment.Pro
 	cfg := runner.Config{
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
-		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
+		BaseEnv:         buildBaseEnv(os.Environ(), p.resolvedEnvProfile().Env, profile.SettingsModule),
 		Invocation:      eng.Invocation(),
 	}
 	return runner.SpawnFallback(context.Background(), interp.Path, root, cfg), nil
@@ -163,7 +168,7 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		Extracted:       extracted,
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
-		BaseEnv:         buildBaseEnv(os.Environ(), profile.SettingsModule),
+		BaseEnv:         buildBaseEnv(os.Environ(), p.resolvedEnvProfile().Env, profile.SettingsModule),
 		Invocation:      eng.Invocation(),
 	}
 
