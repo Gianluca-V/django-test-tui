@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or discussion
+    url: https://github.com/Gianluca-V/django-test-tui/discussions
+    about: Ask questions and discuss ideas here instead of opening an issue.
+  - name: Security vulnerability
+    url: https://github.com/Gianluca-V/django-test-tui/security/advisories/new
+    about: Report security issues privately — please do not open a public issue.
