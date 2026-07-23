@@ -29,6 +29,12 @@ type Profile struct {
 	// setup/teardown pipeline runs for this profile -- the pre-Phase-3b
 	// direct runner.Spawn path.
 	Providers []config.ProviderSpec
+
+	// Env is this profile's static "KEY=VALUE" environment overrides (see
+	// LoadProfiles and cmd/runner's buildBaseEnv), merged into the test
+	// run's BaseEnv (spec: env-injection, "Static Profile Env Injection").
+	// Empty/nil means no additive env entries -- the pre-3c behavior.
+	Env []string
 }
 
 // Label renders a short, human-readable identity for the profile -- used

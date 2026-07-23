@@ -52,6 +52,7 @@ func LoadProfiles(cfg config.ProjectConfig) ([]Profile, error) {
 			Interpreter:    Interpreter{Path: spec.Interpreter},
 			SettingsModule: spec.SettingsModule,
 			Providers:      resolved,
+			Env:            spec.Env,
 		})
 	}
 	return profiles, nil
