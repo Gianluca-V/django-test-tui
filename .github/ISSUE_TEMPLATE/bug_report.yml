@@ -1,0 +1,69 @@
+name: Bug report
+description: Report something that isn't working as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a bug! Please fill in as much as you can — it makes
+        fixing the issue much faster. For security vulnerabilities, do **not** use
+        this form — see [SECURITY.md](../blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, and what you expected instead.
+      placeholder: When I ran the failing tests, the run screen hung on...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The exact steps (and, if possible, a minimal project or config).
+      placeholder: |
+        1. Run `runner` in a pytest project with...
+        2. Select ...
+        3. Press `r`
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Test engine
+      options:
+        - Django
+        - pytest
+        - Both / not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux (Debian/Ubuntu)
+        - Other Linux
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: runner version/commit, Go version, and Python/Django/pytest versions.
+      placeholder: "runner @ <commit>, go1.23.0, Python 3.12, pytest 9.1"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: runner.yaml (if any)
+      description: Your configuration, with secrets redacted.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Any error output or a screenshot of the TUI.
