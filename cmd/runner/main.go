@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -285,11 +286,22 @@ func main() {
 	}
 	envHolder := &envProfileHolder{profiles: envProfiles, selected: resolveDefaultEnvProfile(envProfiles)}
 
+	// The guided-DB-install pre-flight (spec: guided-db-install/Guided
+	// Install Prompt) is computed against the non-interactive default
+	// profile (envHolder's own interim seed, same one buildProviders would
+	// use before any profile-picker pick lands) -- a nil dial defaults
+	// dbinstall.Detect to a real net.Dialer. An empty result is the
+	// overwhelming common case (environment.install absent/disabled, or no
+	// tcp_wait provider configured) and leaves WithDBInstallPrompt a
+	// complete no-op, matching every pre-3c-2 project exactly.
+	dbInstallCommand := resolveDBInstallCommand(runtime.GOOS, envHolder.get(), projectCfg.Environment.Install, nil)
+
 	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder, envProfileHolder: envHolder}).
 		WithStore(store).
 		WithEnvironment(projectEnvironmentResolver{dir: cwd}).
 		WithEngineChoices(engineChoices, holder).
-		WithEnvironmentProfiles(envProfiles, envHolder)
+		WithEnvironmentProfiles(envProfiles, envHolder).
+		WithDBInstallPrompt(dbInstallCommand)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
