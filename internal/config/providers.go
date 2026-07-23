@@ -96,6 +96,22 @@ func buildOneProvider(spec ProviderSpec) (orchestration.Provider, error) {
 			WaitTimeout: waitTimeout,
 			DownTimeout: downTimeout,
 		}, nil
+	case "tcp_wait":
+		waitTimeout, err := parseTimeout(spec.WaitTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("config: provider %q: %w", spec.Name, err)
+		}
+		interval, err := parseTimeout(spec.Interval)
+		if err != nil {
+			return nil, fmt.Errorf("config: provider %q: %w", spec.Name, err)
+		}
+		return &orchestration.TCPWaitProvider{
+			NameStr:     spec.Name,
+			Host:        spec.Host,
+			Port:        spec.Port,
+			WaitTimeout: waitTimeout,
+			Interval:    interval,
+		}, nil
 	default:
 		return nil, fmt.Errorf("config: provider %q: unknown type %q", spec.Name, spec.Type)
 	}

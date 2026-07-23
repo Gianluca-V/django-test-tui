@@ -227,6 +227,75 @@ func TestBuildProviders_NonComposeProfileUnaffected(t *testing.T) {
 	}
 }
 
+// TestBuildProviders_TCPWaitProviderFieldsThreaded proves the tcp_wait case
+// in buildOneProvider (spec: "Valid tcp_wait spec builds a provider"): a
+// valid type: tcp_wait ProviderSpec produces an
+// *orchestration.TCPWaitProvider with every field threaded through,
+// including the wait-timeout/interval durations parsed from their string
+// form.
+func TestBuildProviders_TCPWaitProviderFieldsThreaded(t *testing.T) {
+	specs := []ProviderSpec{
+		{
+			Name:        "wait-db",
+			Type:        "tcp_wait",
+			Host:        "localhost",
+			Port:        5432,
+			WaitTimeout: "30s",
+			Interval:    "500ms",
+		},
+	}
+	profile := ProfileSpec{Name: "dev", Providers: []string{"wait-db"}}
+
+	got, err := BuildProviders(profile, specs)
+	if err != nil {
+		t.Fatalf("BuildProviders() error = %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len(got) = %d, want 1", len(got))
+	}
+
+	waitProv, ok := got[0].(*orchestration.TCPWaitProvider)
+	if !ok {
+		t.Fatalf("got[0] type = %T, want *orchestration.TCPWaitProvider", got[0])
+	}
+	if waitProv.Name() != "wait-db" {
+		t.Errorf("Name() = %q, want %q", waitProv.Name(), "wait-db")
+	}
+	if waitProv.Host != "localhost" {
+		t.Errorf("Host = %q, want %q", waitProv.Host, "localhost")
+	}
+	if waitProv.Port != 5432 {
+		t.Errorf("Port = %d, want 5432", waitProv.Port)
+	}
+	if waitProv.WaitTimeout != 30*time.Second {
+		t.Errorf("WaitTimeout = %v, want 30s", waitProv.WaitTimeout)
+	}
+	if waitProv.Interval != 500*time.Millisecond {
+		t.Errorf("Interval = %v, want 500ms", waitProv.Interval)
+	}
+}
+
+// TestBuildProviders_TCPWaitUnresolvedDurationsAreZero triangulates a
+// minimal tcp_wait spec (no wait_timeout/interval set) -- the resulting
+// TCPWaitProvider must have zero-value durations, letting its own defaults
+// apply, not an error.
+func TestBuildProviders_TCPWaitUnresolvedDurationsAreZero(t *testing.T) {
+	specs := []ProviderSpec{
+		{Name: "wait-db", Type: "tcp_wait", Host: "localhost", Port: 5432},
+	}
+	got, err := BuildProviders(ProfileSpec{Providers: []string{"wait-db"}}, specs)
+	if err != nil {
+		t.Fatalf("BuildProviders() error = %v", err)
+	}
+	waitProv := got[0].(*orchestration.TCPWaitProvider)
+	if waitProv.WaitTimeout != 0 {
+		t.Errorf("WaitTimeout = %v, want 0", waitProv.WaitTimeout)
+	}
+	if waitProv.Interval != 0 {
+		t.Errorf("Interval = %v, want 0", waitProv.Interval)
+	}
+}
+
 // TestBuildProviders_UnknownProviderReferenceErrors proves BuildProviders
 // itself fails fast on an unresolved reference, independent of
 // EnvironmentConfig.Validate (defense in depth: callers that construct
