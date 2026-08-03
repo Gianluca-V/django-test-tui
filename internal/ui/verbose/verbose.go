@@ -99,6 +99,32 @@ func (m Model) SetSize(width, height int) Model {
 // navigate back to the Run screen (handled by the root model itself).
 func (m Model) Searching() bool { return m.searching }
 
+// PlainText returns the open test's detail as unstyled text (id, traceback,
+// and captured stdout/stderr), for copying to the system clipboard. It is
+// reconstructed from the raw TestDetail rather than the rendered viewport
+// content so it never carries lipgloss ANSI styling.
+func (m Model) PlainText() string {
+	var b strings.Builder
+	b.WriteString(m.detail.ID)
+	b.WriteString("\n")
+	if m.detail.Traceback != "" {
+		b.WriteString("\n")
+		b.WriteString(m.detail.Traceback)
+		b.WriteString("\n")
+	}
+	if m.detail.Stdout != "" {
+		b.WriteString("\n--- stdout ---\n")
+		b.WriteString(m.detail.Stdout)
+		b.WriteString("\n")
+	}
+	if m.detail.Stderr != "" {
+		b.WriteString("\n--- stderr ---\n")
+		b.WriteString(m.detail.Stderr)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 // Update satisfies the sub-model Update contract used by the root ui.Model.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	if !m.active {

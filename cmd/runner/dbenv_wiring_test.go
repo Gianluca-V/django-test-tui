@@ -65,7 +65,7 @@ func TestProjectRunner_Start_InjectsResolvedEnvProfileEnv_NotUIPickerProfileEnv(
 	dir := t.TempDir()
 	writeWiringEnvMarkerCheckManagePy(t, dir, "from-env-profile")
 
-	holder, _ := resolveEngineSelection(dir, "")
+	holder, _ := resolveEngineSelection(dir, "", "", nil, nil)
 	envProfile := environment.Profile{Name: "envprofile", Env: []string{"WIRING_MARKER=from-env-profile"}}
 	r := projectRunner{dir: dir, holder: holder, envProfile: envProfile}
 
@@ -109,7 +109,7 @@ func TestProjectRunner_StartFallback_InjectsResolvedEnvProfileEnv_NotUIPickerPro
 	dir := t.TempDir()
 	writeWiringEnvMarkerCaptureManagePy(t, dir)
 
-	holder, _ := resolveEngineSelection(dir, "")
+	holder, _ := resolveEngineSelection(dir, "", "", nil, nil)
 	envProfile := environment.Profile{Name: "envprofile", Env: []string{"WIRING_MARKER=from-env-profile"}}
 	r := projectRunner{dir: dir, holder: holder, envProfile: envProfile}
 

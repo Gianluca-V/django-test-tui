@@ -18,6 +18,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
 	"github.com/gianluca-v/django-test-tui/internal/runner"
 	"github.com/gianluca-v/django-test-tui/internal/ui"
+	"github.com/gianluca-v/django-test-tui/internal/ui/settings"
 )
 
 // projectDiscoverer implements ui.Discoverer against the real discovery
@@ -99,6 +100,47 @@ type projectRunner struct {
 	// never wires one) falls back to the static field unchanged --
 	// non-regression.
 	envProfileHolder *envProfileHolder
+
+	// testArgs are runner.yaml's django.test_args, injected as
+	// runner.Config.ExtraArgs on every run (e.g. ["--keepdb"]). The pytest
+	// engine ignores them (it builds its own argv via a non-nil Invocation).
+	testArgs []string
+
+	// parallel is runner.yaml's django.parallel ("", "auto", or a positive
+	// integer). When set, djangoParallelArgs turns it into a "--parallel=<v>"
+	// token prepended to the effective ExtraArgs. The pytest engine ignores
+	// ExtraArgs entirely (non-nil Invocation).
+	parallel string
+
+	// coverage is runner.yaml's coverage.enabled. When true, the Django run is
+	// wrapped in `python -m coverage run` and the handle is a ui.CoverageReporter
+	// delivering the parsed post-run report. Only the Django engine measures
+	// coverage.
+	coverage bool
+}
+
+// djangoParallelArgs turns a django.parallel config value into the argv
+// tokens to append to a `manage.py test` invocation: nil for "" (off), or a
+// single "--parallel=<v>" token otherwise. The value is already validated by
+// config.Validate (auto or a positive integer), so no re-validation here.
+func djangoParallelArgs(parallel string) []string {
+	if parallel == "" {
+		return nil
+	}
+	return []string{"--parallel=" + parallel}
+}
+
+// djangoExtraArgs is the effective runner.Config.ExtraArgs for a run: the
+// parallel flag (if any) followed by the configured test_args. A fresh slice
+// each call so callers never share backing storage.
+func (p projectRunner) djangoExtraArgs() []string {
+	pa := djangoParallelArgs(p.parallel)
+	if len(pa) == 0 && len(p.testArgs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(pa)+len(p.testArgs))
+	out = append(out, pa...)
+	return append(out, p.testArgs...)
 }
 
 // resolvedEnvProfile returns the named environment profile that should
@@ -135,11 +177,18 @@ func (p projectRunner) StartFallback(selection []string, profile environment.Pro
 		return nil, err
 	}
 
+	entrypoint, err := resolveEntrypoint(eng, p.dir)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := runner.Config{
 		Selection:       selection,
 		InterpreterArgs: interp.Args,
 		BaseEnv:         buildBaseEnv(os.Environ(), p.resolvedEnvProfile().Env, profile.SettingsModule),
 		Invocation:      eng.Invocation(),
+		Entrypoint:      entrypoint,
+		ExtraArgs:       p.djangoExtraArgs(),
 	}
 	return runner.SpawnFallback(context.Background(), interp.Path, root, cfg), nil
 }
@@ -160,6 +209,11 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		return nil, err
 	}
 
+	entrypoint, err := resolveEntrypoint(eng, p.dir)
+	if err != nil {
+		return nil, err
+	}
+
 	extracted, err := eng.ExtractShim()
 	if err != nil {
 		return nil, err
@@ -171,12 +225,60 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		InterpreterArgs: interp.Args,
 		BaseEnv:         buildBaseEnv(os.Environ(), p.resolvedEnvProfile().Env, profile.SettingsModule),
 		Invocation:      eng.Invocation(),
+		Entrypoint:      entrypoint,
+		ExtraArgs:       p.djangoExtraArgs(),
 	}
 
 	providers, err := buildProviders(p.resolvedEnvProfile())
 	if err != nil {
 		extracted.Cleanup()
 		return nil, err
+	}
+
+	// When coverage is enabled, wrap the invocation in `coverage run` (writing
+	// to a temp data file kept out of the project) so a post-run `coverage
+	// json` can report line coverage; --parallel-mode is added when the run is
+	// itself parallel so worker subprocesses are measured too.
+	var covDataDir string
+	if p.coverage {
+		dataFile, err := newCoverageDataFile()
+		if err != nil {
+			extracted.Cleanup()
+			return nil, err
+		}
+		covDataDir = filepath.Dir(dataFile)
+		cfg.Coverage = &runner.CoverageConfig{DataFile: dataFile, ParallelMode: p.parallel != ""}
+	}
+
+	// cleanup removes the extracted shim (and the coverage temp dir, if any)
+	// once the run has fully finished -- for coverage runs, only after the
+	// post-run `coverage json` has read the source files it measured.
+	cleanup := func() {
+		extracted.Cleanup()
+		if covDataDir != "" {
+			os.RemoveAll(covDataDir)
+		}
+	}
+
+	// finish schedules cleanup on the run's done-signal and, for a
+	// coverage-enabled run, wraps the handle so its post-run report is
+	// delivered via ui.CoverageReporter (startCoverageRun owns cleanup then).
+	finish := func(handle ui.RunHandle) ui.RunHandle {
+		if !p.coverage {
+			go func() {
+				<-handle.Done()
+				cleanup()
+			}()
+			return handle
+		}
+		return startCoverageRun(handle, coverageParams{
+			interpPath:   interp.Path,
+			interpArgs:   interp.Args,
+			root:         root,
+			dataFile:     cfg.Coverage.DataFile,
+			parallelMode: cfg.Coverage.ParallelMode,
+			shimDir:      extracted.Dir,
+		}, cleanup)
 	}
 
 	if len(providers) == 0 {
@@ -186,21 +288,10 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 		// exactly as before this change.
 		r, err := runner.Spawn(context.Background(), interp.Path, root, cfg)
 		if err != nil {
-			extracted.Cleanup()
+			cleanup()
 			return nil, err
 		}
-
-		// The extracted shim must stay on disk for the whole subprocess
-		// lifetime; schedule cleanup once the run reaches its confirmed
-		// done-signal (see internal/runner.Run.Done -- both reader
-		// goroutines have exited by then, so nothing can still be
-		// importing the shim).
-		go func() {
-			<-r.Done()
-			extracted.Cleanup()
-		}()
-
-		return r, nil
+		return finish(r), nil
 	}
 
 	// One or more environment providers are configured: wrap runner.Spawn
@@ -216,15 +307,7 @@ func (p projectRunner) Start(selection []string, profile environment.Profile) (u
 	}
 	run := pipeline.Start(context.Background())
 
-	// Mirrors the direct-spawn path above: the extracted shim must outlive
-	// the whole pipeline (setup + run + teardown), so cleanup waits for the
-	// pipeline's own Done signal, not just the inner run's.
-	go func() {
-		<-run.Done()
-		extracted.Cleanup()
-	}()
-
-	return run, nil
+	return finish(run), nil
 }
 
 func main() {
@@ -259,13 +342,46 @@ func main() {
 	// "Invalid config blocks launch") -- LoadProjectConfig's own
 	// zero-value-on-missing-file contract keeps "No config present"
 	// working exactly as before.
-	projectCfg, err := config.LoadProjectConfig(filepath.Join(cwd, "runner.yaml"))
+	// runner.yaml is the hand-written config; runner.local.yaml is the
+	// TUI-managed overlay (see config.WriteOverlay / the in-app Settings
+	// panel), merged on top via LoadWithPersonal so edits saved from the UI
+	// take effect on the next launch without touching the hand-written file.
+	// A missing overlay contributes nothing (LoadWithPersonal's own
+	// missing-file contract).
+	overlayPath := filepath.Join(cwd, "runner.local.yaml")
+	projectCfg, err := config.LoadWithPersonal(filepath.Join(cwd, "runner.yaml"), overlayPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
 	}
 
-	holder, engineChoices := resolveEngineSelection(cwd, projectCfg.Project.Engine)
+	holder, engineChoices := resolveEngineSelection(cwd, projectCfg.Project.Engine, projectCfg.Django.ManagePy, projectCfg.Discovery.TestBaseClasses, projectCfg.Discovery.SourceRoots)
+
+	// settingsPersister bridges the in-app Settings panel to the config +
+	// engine packages internal/ui never imports: it writes the overlay and
+	// applies discovery edits to the shared engineHolder so discovery re-runs
+	// with the new source roots / base classes. Seeded from the merged config.
+	composeFile, composeService, dbHost, dbPort := dbValuesFromConfig(projectCfg.Environment)
+	settingsStore := &settingsPersister{
+		overlayPath: overlayPath,
+		holder:      holder,
+		values: settings.Values{
+			Engine:           projectCfg.Project.Engine,
+			SettingsModule:   projectCfg.Django.SettingsModule,
+			ManagePy:         projectCfg.Django.ManagePy,
+			SourceRoots:      projectCfg.Discovery.SourceRoots,
+			TestBaseClasses:  projectCfg.Discovery.TestBaseClasses,
+			TestArgs:         projectCfg.Django.TestArgs,
+			Parallel:         projectCfg.Django.Parallel,
+			Coverage:         projectCfg.Coverage.Enabled,
+			ComposeFile:      composeFile,
+			ComposeService:   composeService,
+			DBHost:           dbHost,
+			DBPort:           dbPort,
+			DBInstallEnabled: projectCfg.Environment.Install.Enabled,
+			DBInstallEngine:  projectCfg.Environment.Install.Engine,
+		},
+	}
 
 	// Named environment profiles (runner.yaml's environment.profiles, PR3
 	// schema) are resolved here: 0 or 1 profile auto-selects non-
@@ -296,13 +412,15 @@ func main() {
 	// complete no-op, matching every pre-3c-2 project exactly.
 	dbInstallCommand := resolveDBInstallCommand(runtime.GOOS, envHolder.get(), projectCfg.Environment.Install, nil)
 
-	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder, envProfileHolder: envHolder}).
+	model := ui.NewModel(projectDiscoverer{dir: cwd, holder: holder}, projectRunner{dir: cwd, holder: holder, envProfileHolder: envHolder, testArgs: projectCfg.Django.TestArgs, parallel: projectCfg.Django.Parallel, coverage: projectCfg.Coverage.Enabled}).
 		WithStore(store).
 		WithEnvironment(projectEnvironmentResolver{dir: cwd}).
 		WithEngineChoices(engineChoices, holder).
 		WithEnvironmentProfiles(envProfiles, envHolder).
-		WithDBInstallPrompt(dbInstallCommand)
-	if _, err := tea.NewProgram(model).Run(); err != nil {
+		WithDBInstallPrompt(dbInstallCommand).
+		WithParallel(projectCfg.Django.Parallel != "").
+		WithSettings(settingsStore)
+	if _, err := tea.NewProgram(model, tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "django-test-tui:", err)
 		os.Exit(1)
 	}

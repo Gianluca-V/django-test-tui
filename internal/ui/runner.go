@@ -6,6 +6,7 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
 	"github.com/gianluca-v/django-test-tui/internal/runner/textparse"
+	"github.com/gianluca-v/django-test-tui/internal/ui/coverage"
 )
 
 // RunHandle is the live handle to one spawned test run: a stream of
@@ -61,6 +62,51 @@ type SetupReporter interface {
 	SetupError() error
 }
 
+// StderrSnapshotter is optionally implemented by a RunHandle to expose the
+// captured tail of the spawned process's stderr. *runner.Run implements it
+// (StderrSnapshot). The root model uses it to surface the process's error
+// output when a run ends INCOMPLETE (the process exited before emitting
+// run_end -- a Django boot/collection/DB error, a crash), so the user sees
+// the actual traceback instead of only the bare "incomplete run" message.
+// A RunHandle that does not implement it (every fake, or a pipeline handle
+// that does not forward it) simply fails the type assertion and no stderr is
+// shown -- exactly the pre-existing behavior.
+type StderrSnapshotter interface {
+	StderrSnapshot() []byte
+}
+
+// CoverageReport is the project-scoped line-coverage result the Coverage panel
+// renders, delivered once (asynchronously) after a coverage-enabled run
+// finishes. Err is set if measurement or parsing failed (e.g. the `coverage`
+// package is not installed in the target environment) -- the panel then shows
+// that reason instead of numbers, never a crash. It is a self-contained leaf
+// DTO (no behavior), so internal/ui depending on it pulls in no concrete spawn
+// implementation -- the same category as pyshim.Event / textparse.Summary.
+type CoverageReport struct {
+	TotalPercent float64
+	Files        []CoverageFileRow
+	Err          error
+}
+
+// CoverageFileRow is one file's coverage line in the panel.
+type CoverageFileRow struct {
+	Path         string
+	Percent      float64
+	Statements   int
+	MissingLines int
+}
+
+// CoverageReporter is optionally implemented by a RunHandle that measures
+// coverage: Coverage() returns a channel delivering exactly one CoverageReport
+// once the run has finished and the post-run `coverage json` has been parsed,
+// then closed. A RunHandle that does not implement it (every fake, and every
+// non-coverage run) simply fails the type assertion -- no Coverage panel data
+// is ever requested. Locally declared (structural satisfaction) so internal/ui
+// depends on no concrete coverage implementation.
+type CoverageReporter interface {
+	Coverage() <-chan CoverageReport
+}
+
 // TestRunner starts a new test run for the given dotted-path selection (an
 // empty selection means "run everything", matching
 // internal/runner.Config.Selection's own contract) using profile (the
@@ -85,18 +131,29 @@ type TestRunner interface {
 type runStartedMsg struct {
 	gen       int
 	selection []string
-	profile   environment.Profile
-	handle    RunHandle
-	err       error
+	// seed is the set of ids the run screen should pre-seed as Pending rows.
+	// It is usually equal to selection, but differs for a "run all" (the
+	// selection is coarse root-module labels the engine loads, while the run
+	// screen must seed NOTHING and let per-test rows stream in as events
+	// arrive -- seeding a module id would leave an orphan Pending row the
+	// per-method events never resolve). A nil seed means "default to
+	// selection", so the many test constructors that set only selection keep
+	// their pre-seeded rows unchanged.
+	seed    []string
+	profile environment.Profile
+	handle  RunHandle
+	err     error
 }
 
 // startRunCmd runs the injected TestRunner as a tea.Cmd -- starting a run
 // spawns a real subprocess, so it must never run inline inside Update, per
-// the bubbletea-tui skill's hard rule on long-running work.
-func startRunCmd(r TestRunner, selection []string, profile environment.Profile, gen int) tea.Cmd {
+// the bubbletea-tui skill's hard rule on long-running work. selection is
+// what the engine runs; seed is what the run screen pre-seeds (see
+// runStartedMsg.seed) -- pass a nil seed to default it to selection.
+func startRunCmd(r TestRunner, selection, seed []string, profile environment.Profile, gen int) tea.Cmd {
 	return func() tea.Msg {
 		handle, err := r.Start(selection, profile)
-		return runStartedMsg{gen: gen, selection: selection, profile: profile, handle: handle, err: err}
+		return runStartedMsg{gen: gen, selection: selection, seed: seed, profile: profile, handle: handle, err: err}
 	}
 }
 
@@ -145,6 +202,48 @@ func waitForFallback(handle RunHandle, gen int) tea.Cmd {
 			}
 		}
 	}
+}
+
+// coverageReadyMsg is produced by waitForCoverage once a coverage-enabled
+// run (identified by gen) has finished and its post-run `coverage json` has
+// been parsed (or failed). gen guards against a superseded run's report
+// landing on a newer run.
+type coverageReadyMsg struct {
+	gen    int
+	report CoverageReport
+}
+
+// waitForCoverage blocks (in its own tea.Cmd goroutine) on the reporter's
+// one-shot Coverage() channel, delivering the parsed report as a
+// coverageReadyMsg. A closed channel with no value (the reporter chose not to
+// send -- should not happen, but is handled) yields nil so no msg is emitted.
+func waitForCoverage(reporter CoverageReporter, gen int) tea.Cmd {
+	return func() tea.Msg {
+		report, ok := <-reporter.Coverage()
+		if !ok {
+			return nil
+		}
+		return coverageReadyMsg{gen: gen, report: report}
+	}
+}
+
+// toCoverageRows converts the transport DTO's per-file rows into the coverage
+// sub-model's own FileRow type (the coverage package cannot import internal/ui,
+// which imports it -- so the root model does the translation).
+func toCoverageRows(files []CoverageFileRow) []coverage.FileRow {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]coverage.FileRow, len(files))
+	for i, f := range files {
+		out[i] = coverage.FileRow{
+			Path:         f.Path,
+			Percent:      f.Percent,
+			Statements:   f.Statements,
+			MissingLines: f.MissingLines,
+		}
+	}
+	return out
 }
 
 // fallbackResultMsg is produced by waitForFallbackResult once the degraded

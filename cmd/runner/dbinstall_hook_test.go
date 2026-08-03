@@ -23,13 +23,24 @@ func alwaysUnreachableDialer(ctx context.Context, network, address string) (net.
 	return nil, errors.New("connection refused")
 }
 
-// profileWithTCPWait is a resolved environment.Profile carrying a
-// tcp_wait provider spec, mirroring what environment.LoadProfiles would
-// produce for a compose+tcp_wait profile (see internal/config/testdata/
-// valid-environment-tcpwait-env.yaml).
+// profileWithTCPWait is a resolved environment.Profile that only waits for
+// an externally-provided database -- the profile shape the guided-install
+// pre-flight is actually for: nothing in the profile will start a DB, so an
+// unreachable port genuinely means "no database on this machine".
 func profileWithTCPWait(host string, port int) environment.Profile {
 	return environment.Profile{
 		Name: "dev",
+		Providers: []config.ProviderSpec{
+			{Name: "wait-db", Type: "tcp_wait", Host: host, Port: port},
+		},
+	}
+}
+
+// profileWithComposeAndTCPWait is the containerized counterpart: the
+// profile brings its own database up via Compose before the tcp_wait runs.
+func profileWithComposeAndTCPWait(host string, port int) environment.Profile {
+	return environment.Profile{
+		Name: "docker",
 		Providers: []config.ProviderSpec{
 			{Name: "db", Type: "compose", ComposeFile: "docker-compose.yml"},
 			{Name: "wait-db", Type: "tcp_wait", Host: host, Port: port},
@@ -105,6 +116,41 @@ func TestResolveDBInstallCommand_Enabled_DBAbsent_ReturnsExactCommand(t *testing
 	want := "sudo apt-get install -y postgresql"
 	if got != want {
 		t.Errorf("resolveDBInstallCommand() = %q, want %q", got, want)
+	}
+}
+
+// TestResolveDBInstallCommand_ComposeProfile_DBAbsent_ReturnsEmpty covers
+// the containerized profile: the DB is unreachable at pre-flight time
+// precisely BECAUSE the compose provider has not run yet, so offering to
+// install a local server is wrong -- the user already chose Docker, and the
+// profile is about to start the database itself.
+func TestResolveDBInstallCommand_ComposeProfile_DBAbsent_ReturnsEmpty(t *testing.T) {
+	profile := profileWithComposeAndTCPWait("localhost", 5432)
+	install := config.InstallConfig{Enabled: true, Engine: "postgres"}
+
+	got := resolveDBInstallCommand("linux", profile, install, alwaysUnreachableDialer)
+	if got != "" {
+		t.Errorf("resolveDBInstallCommand() = %q, want empty when the profile provisions its own DB via compose", got)
+	}
+}
+
+// TestProvisionsOwnDatabase_DistinguishesComposeProfiles pins the predicate
+// itself: only a compose provider counts as "this profile starts its own
+// database" -- a command/script provider might do anything, so it must not
+// suppress the prompt.
+func TestProvisionsOwnDatabase_DistinguishesComposeProfiles(t *testing.T) {
+	if !provisionsOwnDatabase(profileWithComposeAndTCPWait("localhost", 5432)) {
+		t.Error("provisionsOwnDatabase() = false for a compose profile, want true")
+	}
+	if provisionsOwnDatabase(profileWithTCPWait("localhost", 5432)) {
+		t.Error("provisionsOwnDatabase() = true for a tcp_wait-only profile, want false")
+	}
+	migrateOnly := environment.Profile{
+		Name:      "dev",
+		Providers: []config.ProviderSpec{{Name: "migrate", Type: "command", Setup: "python manage.py migrate"}},
+	}
+	if provisionsOwnDatabase(migrateOnly) {
+		t.Error("provisionsOwnDatabase() = true for a command-only profile, want false")
 	}
 }
 

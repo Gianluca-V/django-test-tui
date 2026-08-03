@@ -16,10 +16,107 @@ func TestConfig_Args_FullSuite(t *testing.T) {
 		Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
 	}
 	got := cfg.Args()
-	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0"}
+	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Args() = %v, want %v", got, want)
 	}
+}
+
+// TestConfig_Args_CustomEntrypoint proves a non-empty Entrypoint replaces
+// the default "manage.py" script argument in both the live and fallback
+// argv -- the mechanism that lets a project whose Django entrypoint is a
+// hand-rolled main.py be run (see discovery.ResolveProject).
+func TestConfig_Args_CustomEntrypoint(t *testing.T) {
+	cfg := Config{
+		Extracted:       &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
+		Entrypoint:      "main.py",
+		InterpreterArgs: []string{"-3"},
+		Selection:       []string{"tests.test_orders"},
+	}
+
+	gotArgs := cfg.Args()
+	wantArgs := []string{"-3", "main.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput", "tests.test_orders"}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Errorf("Args() = %v, want %v", gotArgs, wantArgs)
+	}
+
+	gotFallback := cfg.FallbackArgs()
+	wantFallback := []string{"-3", "main.py", "test", "--noinput", "tests.test_orders"}
+	if !reflect.DeepEqual(gotFallback, wantFallback) {
+		t.Errorf("FallbackArgs() = %v, want %v", gotFallback, wantFallback)
+	}
+}
+
+// TestConfig_Args_ExtraArgs proves django.test_args (e.g. --keepdb) are
+// appended after the runner's own flags and before the selection, in both
+// the live and fallback argv.
+func TestConfig_Args_ExtraArgs(t *testing.T) {
+	cfg := Config{
+		Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
+		ExtraArgs: []string{"--keepdb"},
+		Selection: []string{"app.tests.A"},
+	}
+	gotArgs := cfg.Args()
+	wantArgs := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput", "--keepdb", "app.tests.A"}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Errorf("Args() = %v, want %v", gotArgs, wantArgs)
+	}
+	gotFallback := cfg.FallbackArgs()
+	wantFallback := []string{"manage.py", "test", "--noinput", "--keepdb", "app.tests.A"}
+	if !reflect.DeepEqual(gotFallback, wantFallback) {
+		t.Errorf("FallbackArgs() = %v, want %v", gotFallback, wantFallback)
+	}
+}
+
+// TestConfig_Args_Coverage proves a coverage-enabled Config wraps the whole
+// `manage.py test ...` command in `python -m coverage run --data-file=<f>`,
+// adding --parallel-mode when the run is parallel -- while the fallback argv
+// (which never measures coverage) is left unwrapped.
+func TestConfig_Args_Coverage(t *testing.T) {
+	cfg := Config{
+		Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
+		Coverage:  &CoverageConfig{DataFile: "/tmp/cov.data", ParallelMode: true},
+		Selection: []string{"app.tests.A"},
+	}
+	gotArgs := cfg.Args()
+	wantArgs := []string{
+		"-m", "coverage", "run", "--data-file=/tmp/cov.data", "--parallel-mode",
+		"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput", "app.tests.A",
+	}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Errorf("Args() = %v, want %v", gotArgs, wantArgs)
+	}
+
+	// Serial coverage omits --parallel-mode.
+	serial := Config{
+		Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"},
+		Coverage:  &CoverageConfig{DataFile: "/tmp/cov.data"},
+	}
+	if got := serial.Args(); reflect.DeepEqual(got, gotArgs) || !containsSeq(got, []string{"-m", "coverage", "run", "--data-file=/tmp/cov.data", "manage.py"}) {
+		t.Errorf("serial coverage Args() = %v, want a `coverage run` wrap WITHOUT --parallel-mode", got)
+	}
+
+	// The fallback re-run never wraps in coverage.
+	if got := cfg.FallbackArgs(); containsSeq(got, []string{"coverage"}) {
+		t.Errorf("FallbackArgs() = %v, want NO coverage wrap", got)
+	}
+}
+
+// containsSeq reports whether sub appears as a contiguous subsequence of s.
+func containsSeq(s, sub []string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		match := true
+		for j := range sub {
+			if s[i+j] != sub[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func TestConfig_Args_WithSelection(t *testing.T) {
@@ -30,7 +127,7 @@ func TestConfig_Args_WithSelection(t *testing.T) {
 	got := cfg.Args()
 	want := []string{
 		"manage.py", "test",
-		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0",
+		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput",
 		"app.tests.TestCase.test_method",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -46,7 +143,7 @@ func TestConfig_Args_MultiSelectionPreservesOrder(t *testing.T) {
 	got := cfg.Args()
 	want := []string{
 		"manage.py", "test",
-		"--testrunner=runnershim_abc.runner.NDJSONRunner", "-v0",
+		"--testrunner=runnershim_abc.runner.NDJSONRunner", "-v0", "--noinput",
 		"app.tests.A", "app.tests.B.test_x",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -70,7 +167,7 @@ func TestConfig_Args_PrependsInterpreterArgs(t *testing.T) {
 	want := []string{
 		"-3",
 		"manage.py", "test",
-		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0",
+		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput",
 		"app.tests.TestCase.test_method",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -84,7 +181,7 @@ func TestConfig_Args_PrependsInterpreterArgs(t *testing.T) {
 func TestConfig_Args_EmptyInterpreterArgs_UnchangedFromBaseline(t *testing.T) {
 	cfg := Config{Extracted: &pyshim.Extracted{PackageName: "runnershim_deadbeef"}}
 	got := cfg.Args()
-	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0"}
+	want := []string{"manage.py", "test", "--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Args() = %v, want %v", got, want)
 	}
@@ -125,7 +222,7 @@ func TestConfig_Env_PrependsToExistingPYTHONPATH(t *testing.T) {
 func TestConfig_FallbackArgs_OmitsTestrunnerFlag(t *testing.T) {
 	cfg := Config{Selection: []string{"app.tests.TestCase.test_method"}}
 	got := cfg.FallbackArgs()
-	want := []string{"manage.py", "test", "app.tests.TestCase.test_method"}
+	want := []string{"manage.py", "test", "--noinput", "app.tests.TestCase.test_method"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("FallbackArgs() = %v, want %v", got, want)
 	}
@@ -136,7 +233,7 @@ func TestConfig_FallbackArgs_OmitsTestrunnerFlag(t *testing.T) {
 func TestConfig_FallbackArgs_PrependsInterpreterArgs(t *testing.T) {
 	cfg := Config{InterpreterArgs: []string{"-3"}}
 	got := cfg.FallbackArgs()
-	want := []string{"-3", "manage.py", "test"}
+	want := []string{"-3", "manage.py", "test", "--noinput"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("FallbackArgs() = %v, want %v", got, want)
 	}
@@ -179,14 +276,14 @@ func TestConfig_Args_FallbackArgs_Env_NilInvocation_ByteIdenticalToDjangoBaselin
 	wantArgs := []string{
 		"-3",
 		"manage.py", "test",
-		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0",
+		"--testrunner=runnershim_deadbeef.runner.NDJSONRunner", "-v0", "--noinput",
 		"app.tests.TestCase.test_method",
 	}
 	if got := cfg.Args(); !reflect.DeepEqual(got, wantArgs) {
 		t.Fatalf("Args() = %v, want byte-identical pre-seam Django body %v", got, wantArgs)
 	}
 
-	wantFallbackArgs := []string{"-3", "manage.py", "test", "app.tests.TestCase.test_method"}
+	wantFallbackArgs := []string{"-3", "manage.py", "test", "--noinput", "app.tests.TestCase.test_method"}
 	if got := cfg.FallbackArgs(); !reflect.DeepEqual(got, wantFallbackArgs) {
 		t.Fatalf("FallbackArgs() = %v, want byte-identical pre-seam Django body %v", got, wantFallbackArgs)
 	}

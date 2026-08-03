@@ -105,7 +105,29 @@ class NDJSONRunner(DiscoverRunner):
 
             if hasattr(self, "get_databases"):
                 databases = self.get_databases(suite)
-                old_config = self.setup_databases(aliases=databases)
+                # Mirror DiscoverRunner.run_tests: a ParallelTestSuite reads
+                # suite.serialized_aliases/used_aliases in initialize_suite()
+                # (and setup_databases consumes serialized_aliases too).
+                # Because we override run_tests wholesale, we must reproduce
+                # these assignments or `--parallel N` crashes with
+                # "AttributeError: 'ParallelTestSuite' object has no attribute
+                # 'serialized_aliases'" before a single test runs. The
+                # sequential (parallel<=1) path builds a plain suite that
+                # never reads them, so this is harmless there.
+                try:
+                    serialized_aliases = {
+                        alias for alias, serialize in databases.items() if serialize
+                    }
+                except AttributeError:  # pragma: no cover - non-dict databases (older API)
+                    serialized_aliases = set()
+                try:
+                    suite.serialized_aliases = serialized_aliases
+                    suite.used_aliases = set(databases)
+                except AttributeError:  # pragma: no cover - suite forbids attrs
+                    pass
+                old_config = self.setup_databases(
+                    aliases=databases, serialized_aliases=serialized_aliases
+                )
             else:  # pragma: no cover - older Django API fallback
                 old_config = self.setup_databases()
 

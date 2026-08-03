@@ -1,7 +1,9 @@
 package discovery
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -31,7 +33,7 @@ func TestScan_RealPythonAgainstFixtureDjangoProject(t *testing.T) {
 	}
 	interp := findRealPythonInterpreter(t)
 
-	tree, err := Scan(interp, "testdata/fixture_project")
+	tree, err := Scan(interp, "testdata/fixture_project", nil, nil)
 	if err != nil {
 		t.Fatalf("Scan() error = %v", err)
 	}
@@ -85,8 +87,140 @@ func TestScan_NonExistentProjectDirReturnsError(t *testing.T) {
 	}
 	interp := findRealPythonInterpreter(t)
 
-	_, err := Scan(interp, "testdata/this_directory_does_not_exist")
+	_, err := Scan(interp, "testdata/this_directory_does_not_exist", nil, nil)
 	if err == nil {
 		t.Fatal("Scan() error = nil, want error for a non-existent project dir")
+	}
+}
+
+// TestScan_CustomTestBaseClass_IsDiscoveredOnlyWhenDeclared is the
+// real-Python integration test for discovery.test_base_classes (the config
+// the user needed): a test class inheriting from a CUSTOM base whose name
+// does not contain "TestCase" (BaseServiceTest) is invisible with the built-in
+// heuristic, and becomes discoverable once that base name is declared --
+// proving both the negative (why only some apps showed up) and the fix.
+func TestScan_CustomTestBaseClass_IsDiscoveredOnlyWhenDeclared(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-subprocess integration test in -short mode")
+	}
+	interp := findRealPythonInterpreter(t)
+
+	dir := t.TempDir()
+	// Mirrors the reported project: an app whose tests inherit from a
+	// project-local BaseServiceTest (defined in a non-test base.py the scanner
+	// never opens), plus one that inherits directly from a *TestCase.
+	const orders = `from tests.base import BaseServiceTest
+
+
+class OrdersTests(BaseServiceTest):
+    def test_create(self):
+        pass
+`
+	const billing = `from rest_framework.test import APITestCase
+
+
+class BillingTests(APITestCase):
+    def test_list(self):
+        pass
+`
+	if err := os.WriteFile(filepath.Join(dir, "test_orders.py"), []byte(orders), 0o644); err != nil {
+		t.Fatalf("write test_orders.py: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test_billing.py"), []byte(billing), 0o644); err != nil {
+		t.Fatalf("write test_billing.py: %v", err)
+	}
+
+	// Without declaring BaseServiceTest: only the APITestCase-based module is
+	// found (the exact symptom the user reported).
+	tree, err := Scan(interp, dir, nil, nil)
+	if err != nil {
+		t.Fatalf("Scan(nil) error = %v", err)
+	}
+	if got := moduleIDs(tree); len(got) != 1 || got[0] != "test_billing" {
+		t.Fatalf("Scan(nil) modules = %v, want only [test_billing] (BaseServiceTest not yet declared)", got)
+	}
+
+	// Declaring BaseServiceTest makes the orders module discoverable too.
+	tree, err = Scan(interp, dir, []string{"BaseServiceTest"}, nil)
+	if err != nil {
+		t.Fatalf("Scan([BaseServiceTest]) error = %v", err)
+	}
+	got := moduleIDs(tree)
+	if len(got) != 2 {
+		t.Fatalf("Scan([BaseServiceTest]) modules = %v, want both test_orders and test_billing", got)
+	}
+	found := map[string]bool{}
+	for _, id := range got {
+		found[id] = true
+	}
+	if !found["test_orders"] || !found["test_billing"] {
+		t.Fatalf("Scan([BaseServiceTest]) modules = %v, want both apps present", got)
+	}
+}
+
+// moduleIDs collects the discovered modules' dotted ids from a Tree in
+// order, for concise assertions.
+func moduleIDs(tree Tree) []string {
+	ids := make([]string, 0, len(tree.Roots))
+	for _, r := range tree.Roots {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// TestScan_SourceRoots_IdRelativeToImportRoot is the real-Python regression
+// test for the reported bug (Django raising "module 'BackEnd.apps' has no
+// attribute 'users'"): a project whose apps live under BackEnd/apps and are
+// imported via a sys.path entry there. Without a source root, discovery
+// emits the filesystem-path id BackEnd.apps.users.tests (which Django cannot
+// resolve at run time); declaring BackEnd/apps as a source root makes the id
+// users.tests -- exactly how the target imports it.
+func TestScan_SourceRoots_IdRelativeToImportRoot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-subprocess integration test in -short mode")
+	}
+	interp := findRealPythonInterpreter(t)
+
+	dir := t.TempDir()
+	appDir := filepath.Join(dir, "BackEnd", "apps", "users")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir app tree: %v", err)
+	}
+	const tests = `from django.test import TestCase
+
+
+class UsersTest(TestCase):
+    def test_login(self):
+        pass
+`
+	if err := os.WriteFile(filepath.Join(appDir, "tests.py"), []byte(tests), 0o644); err != nil {
+		t.Fatalf("write tests.py: %v", err)
+	}
+
+	// Default (no source root): id is the filesystem path from the project
+	// root -- the broken value that does not match the runtime import path.
+	tree, err := Scan(interp, dir, nil, nil)
+	if err != nil {
+		t.Fatalf("Scan(no roots) error = %v", err)
+	}
+	if got := moduleIDs(tree); len(got) != 1 || got[0] != "BackEnd.apps.users.tests" {
+		t.Fatalf("Scan(no roots) module ids = %v, want [BackEnd.apps.users.tests]", got)
+	}
+
+	// With BackEnd/apps declared as a source root: id is relative to it, so
+	// it matches how the target actually imports the module.
+	tree, err = Scan(interp, dir, nil, []string{"BackEnd/apps"})
+	if err != nil {
+		t.Fatalf("Scan(source root) error = %v", err)
+	}
+	got := moduleIDs(tree)
+	if len(got) != 1 || got[0] != "users.tests" {
+		t.Fatalf("Scan([BackEnd/apps]) module ids = %v, want [users.tests]", got)
+	}
+	// The per-test leaf id must also be rebased, since that is what the run
+	// selection passes to Django.
+	leaf := tree.Roots[0].Children[0].Children[0].ID
+	if leaf != "users.tests.UsersTest.test_login" {
+		t.Errorf("leaf id = %q, want %q", leaf, "users.tests.UsersTest.test_login")
 	}
 }

@@ -5,6 +5,8 @@ package ui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,10 +14,13 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
 	"github.com/gianluca-v/django-test-tui/internal/environment"
 	"github.com/gianluca-v/django-test-tui/internal/persistence"
+	"github.com/gianluca-v/django-test-tui/internal/ui/coverage"
 	"github.com/gianluca-v/django-test-tui/internal/ui/enginepicker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/fallback"
 	"github.com/gianluca-v/django-test-tui/internal/ui/history"
@@ -23,6 +28,8 @@ import (
 	"github.com/gianluca-v/django-test-tui/internal/ui/picker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/profilepicker"
 	"github.com/gianluca-v/django-test-tui/internal/ui/runscreen"
+	"github.com/gianluca-v/django-test-tui/internal/ui/settings"
+	"github.com/gianluca-v/django-test-tui/internal/ui/theme"
 	"github.com/gianluca-v/django-test-tui/internal/ui/tree"
 	"github.com/gianluca-v/django-test-tui/internal/ui/verbose"
 )
@@ -81,6 +88,16 @@ const (
 	// screen-priority guard) -- only once every pending pick has landed
 	// does Discovery run.
 	ScreenDBInstallConfirm
+	// ScreenSettings is the in-app Settings panel (see internal/ui/settings):
+	// a normal, tab-navigable screen (like Verbose/History) where the user
+	// edits discovery.test_base_classes live. Added at the end of the const
+	// block so the existing screens' iota values are unchanged.
+	ScreenSettings
+	// ScreenCoverage shows the line-coverage report of the last coverage-enabled
+	// run (see internal/ui/coverage) -- a normal, tab-navigable screen. Added
+	// at the end of the const block so the existing screens' iota values are
+	// unchanged.
+	ScreenCoverage
 )
 
 // next cycles forward: discovery -> environment -> run -> verbose ->
@@ -95,6 +112,10 @@ func (s Screen) next() Screen {
 		return ScreenVerbose
 	case ScreenVerbose:
 		return ScreenHistory
+	case ScreenHistory:
+		return ScreenSettings
+	case ScreenSettings:
+		return ScreenCoverage
 	default:
 		return ScreenDiscovery
 	}
@@ -105,6 +126,10 @@ func (s Screen) next() Screen {
 func (s Screen) prev() Screen {
 	switch s {
 	case ScreenDiscovery:
+		return ScreenCoverage
+	case ScreenCoverage:
+		return ScreenSettings
+	case ScreenSettings:
 		return ScreenHistory
 	case ScreenHistory:
 		return ScreenVerbose
@@ -137,6 +162,10 @@ func (s Screen) label() string {
 		return "Profile"
 	case ScreenDBInstallConfirm:
 		return "DB Install"
+	case ScreenSettings:
+		return "Settings"
+	case ScreenCoverage:
+		return "Coverage"
 	default:
 		return "?"
 	}
@@ -154,12 +183,13 @@ const (
 	discoveryError
 )
 
-// chromeLines is the number of non-tree lines the root View renders around
-// the active screen's body (tab bar + blank line + blank line + help
-// footer). It is subtracted from the terminal height when sizing the tree
-// component's visible window, so the tree's own window truly matches what
-// fits on screen.
-const chromeLines = 4
+// chromeLines is the number of non-body lines the fullscreen root View
+// renders around the active screen's body: the tab bar (1), the status bar
+// (1), the surrounding panel's top+bottom rounded border (2), and the panel
+// title row (1). It is subtracted from the terminal height when sizing the
+// active sub-model's visible window, so a component's own window truly
+// matches the content area that fits inside the bordered frame.
+const chromeLines = 5
 
 // Model is the root Bubble Tea model. It composes the discovery screen's
 // tree component and the run screen's live-results sub-model; verbose is a
@@ -201,6 +231,12 @@ type Model struct {
 	runSelection []string
 	runProfile   environment.Profile
 	runStartedAt time.Time
+
+	// runStderr is the captured stderr tail of a run that ended INCOMPLETE
+	// (the process died before run_end) -- surfaced in the run view so the
+	// user sees the real traceback, not just the bare "incomplete" message.
+	// Cleared when a new run starts.
+	runStderr string
 
 	// envResolver detects available interpreters/settings-module
 	// candidates and is the environment picker screen's data source (see
@@ -295,7 +331,43 @@ type Model struct {
 	dbInstallScreen     installconfirm.Model
 	showDBInstallPrompt bool
 
+	// settingsScreen is the in-app Settings panel (see internal/ui/settings
+	// and ScreenSettings). settingsStore persists its edits to the
+	// runner.local.yaml overlay and applies them to the engine's discovery
+	// base classes -- a nil settingsStore (the default, until WithSettings)
+	// leaves the panel read-only. settingsErr surfaces the last overlay-save
+	// failure in the panel (never a crash -- saving is best-effort).
+	settingsScreen settings.Model
+	settingsStore  SettingsStore
+	settingsErr    error
+
+	// copyNote is a transient status-bar confirmation shown right after a
+	// copy-to-clipboard (the Copy key). It is cleared on the next keypress.
+	copyNote string
+
+	// coverageScreen renders the line-coverage report of the last
+	// coverage-enabled run (see internal/ui/coverage and ScreenCoverage). It
+	// stays empty ("no coverage yet") until a coverageReadyMsg arrives, which
+	// only happens when the run handle implements CoverageReporter (i.e.
+	// coverage was enabled for that run).
+	coverageScreen coverage.Model
+
+	// parallelActive mirrors whether django.parallel is configured (set via
+	// WithParallel at construction). It seeds each run screen's parallel-mode
+	// degradation notice (see runscreen.WithParallelNotice) -- like test_args,
+	// the configured value takes effect on the next launch, so a single
+	// construction-time flag is the right granularity.
+	parallelActive bool
+
 	width, height int
+}
+
+// WithParallel records whether Django parallel execution (django.parallel) is
+// configured, so each run screen shows the parallel-mode degradation notice.
+// Defaults to false (serial); a no-op seam for every caller that never sets it.
+func (m Model) WithParallel(active bool) Model {
+	m.parallelActive = active
+	return m
 }
 
 // NewModel constructs the root Model in its initial state. d is used by
@@ -344,7 +416,12 @@ func NewModel(d Discoverer, r TestRunner) Model {
 		// otherwise a tea.WindowSizeMsg's SetSize call against this seed
 		// must never panic even though the picker is never shown.
 		envProfilePickerScreen: profilepicker.New(nil),
-		clock:                  time.Now,
+		// Seeded empty; WithSettings overwrites it with the real config when
+		// a SettingsStore is wired. A size-msg SetSize against this seed must
+		// never panic even though the panel may never be shown.
+		settingsScreen: settings.New(settings.Values{}),
+		coverageScreen: coverage.New(),
+		clock:          time.Now,
 	}
 }
 
@@ -498,12 +575,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.help.Width = msg.Width
-		m.tree = m.tree.SetHeight(treeViewHeight(msg.Height))
-		m.verboseScreen = m.verboseScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
-		m.historyScreen = m.historyScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
-		m.pickerScreen = m.pickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
-		m.enginePickerScreen = m.enginePickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
-		m.envProfilePickerScreen = m.envProfilePickerScreen.SetSize(msg.Width, treeViewHeight(msg.Height))
+		bodyH := treeViewHeight(msg.Height)
+		_, rightW := splitWidths(msg.Width)
+		fullW := contentWidth(msg.Width)
+		// The tree is the permanent left panel; the run/verbose/history/
+		// environment screens render in the right panel (sized to rightW).
+		// The blocking modals (engine/profile pickers) render full-width.
+		m.tree = m.tree.SetHeight(bodyH)
+		m.verboseScreen = m.verboseScreen.SetSize(rightW, bodyH)
+		m.historyScreen = m.historyScreen.SetSize(rightW, bodyH)
+		m.pickerScreen = m.pickerScreen.SetSize(rightW, bodyH)
+		m.runScreen = m.runScreen.SetSize(rightW, bodyH)
+		m.settingsScreen = m.settingsScreen.SetSize(rightW, bodyH)
+		m.coverageScreen = m.coverageScreen.SetSize(rightW, bodyH)
+		m.enginePickerScreen = m.enginePickerScreen.SetSize(fullW, bodyH)
+		m.envProfilePickerScreen = m.envProfilePickerScreen.SetSize(fullW, bodyH)
 		return m, nil
 
 	case treeDiscoveredMsg:
@@ -532,13 +618,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runSelection = msg.selection
 		m.runProfile = msg.profile
 		m.runStartedAt = m.now()
-		m.runScreen = runscreen.New(msg.selection, msg.gen, msg.handle.Events())
+		seed := msg.seed
+		if seed == nil {
+			// No explicit seed -> default to the selection (the common case,
+			// and what every direct runStartedMsg constructor relies on).
+			seed = msg.selection
+		}
+		m.runScreen = runscreen.New(seed, msg.gen, msg.handle.Events()).WithParallelNotice(m.parallelActive)
 		m.screen = ScreenRun
-		return m, tea.Batch(
+		cmds := []tea.Cmd{
 			runscreen.WaitForEvents(msg.handle.Events(), msg.gen),
 			m.runScreen.SpinnerTick(),
 			waitForFallback(msg.handle, msg.gen),
-		)
+		}
+		// If this run measures coverage, start waiting for its post-run report
+		// (delivered once the process exits and `coverage json` is parsed). A
+		// handle that is not a CoverageReporter (every non-coverage run, every
+		// fake) simply contributes no such command.
+		if cr, ok := msg.handle.(CoverageReporter); ok {
+			cmds = append(cmds, waitForCoverage(cr, msg.gen))
+		}
+		return m, tea.Batch(cmds...)
 
 	// runscreen.EventBatchMsg and spinner.TickMsg are routed to the run
 	// screen unconditionally -- unlike tree key events, which are
@@ -559,7 +659,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// sr.SetupError()!=nil {...label...}"). Every existing fake/plain
 		// RunHandle (the overwhelming majority) simply fails this type
 		// assertion, so nothing changes for them.
-		if wasRunning && m.runScreen.State().IsTerminal() {
+		// StateCancelled is excluded on purpose: cancelling mid-setup is
+		// exactly what makes `docker compose up` exit non-zero, so the
+		// pipeline records a SetupError the USER caused deliberately.
+		// Reporting it turns a clean cancel into what looks like a Docker
+		// crash. Only an uninvited setup failure is worth a note.
+		if wasRunning && m.runScreen.State().IsTerminal() && m.runScreen.State() != runscreen.StateCancelled {
 			if sr, ok := m.runHandle.(SetupReporter); ok {
 				if setupErr := sr.SetupError(); setupErr != nil {
 					m.runNote = fmt.Sprintf("setup failed: %v", setupErr)
@@ -567,11 +672,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Persist exactly once, on the Running -> Completed transition
-		// (run_end arrived) -- a cancelled or incomplete run is
-		// deliberately NOT persisted (spec: run-history only covers
-		// completed runs; see design's terminal-state distinctions).
-		if wasRunning && m.runScreen.State() == runscreen.StateCompleted && m.store != nil {
+		// An INCOMPLETE run means the process exited before emitting run_end
+		// (a Django boot/collection/DB error or a crash). The bare state
+		// message is useless on its own, so surface the captured stderr tail
+		// -- the actual traceback -- if the handle exposes it (see
+		// StderrSnapshotter; the plain runner.Spawn handle does).
+		if wasRunning && m.runScreen.State() == runscreen.StateIncomplete {
+			if ss, ok := m.runHandle.(StderrSnapshotter); ok {
+				m.runStderr = strings.TrimSpace(string(ss.StderrSnapshot()))
+			}
+		}
+
+		// Persist exactly once, on the Running -> terminal transition, for
+		// EVERY terminal state -- completed, cancelled, or incomplete (user
+		// request: run history must keep all executed tests and their
+		// results, not only fully-completed runs). buildRunRecord records
+		// each per-test row's own outcome, and EffectiveCounts derives the
+		// summary from those rows when run_end never arrived (see
+		// runscreen.Model.EffectiveCounts).
+		if wasRunning && m.runScreen.State().IsTerminal() && m.store != nil {
 			rec := buildRunRecord(m.runSelection, m.runProfile, m.runStartedAt, m.now().Sub(m.runStartedAt).Milliseconds(), m.runScreen)
 			cmd = tea.Batch(cmd, saveRunCmd(m.store, rec))
 		}
@@ -602,6 +721,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case envDetectedMsg:
 		m.pickerScreen = m.pickerScreen.SetDetected(msg.interpreters, msg.settingsCandidates, msg.err)
+		return m, nil
+
+	// settingsSavedMsg reports whether the runner.local.yaml overlay was
+	// written. A failure is surfaced as a non-blocking note in the Settings
+	// panel (never a crash -- the edit is already applied in-memory and
+	// discovery has re-run regardless).
+	case settingsSavedMsg:
+		m.settingsErr = msg.err
+		return m, nil
+
+	// copiedMsg upgrades the transient copy confirmation with the fallback
+	// file path (or leaves the clipboard-only note if the file write failed)
+	// -- see copyToClipboardCmd.
+	case copiedMsg:
+		if msg.err == nil {
+			m.copyNote = "✓ copied to clipboard · also saved to " + msg.path
+		}
 		return m, nil
 
 	// engineSelectedMsg is produced by selectEngineCmd once the user's
@@ -679,6 +815,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.screen = ScreenFallback
 		return m, nil
 
+	case coverageReadyMsg:
+		if msg.gen != m.runGen {
+			// A superseded run's report; the current run owns the panel.
+			return m, nil
+		}
+		m.coverageScreen = m.coverageScreen.SetReport(coverage.Report{
+			TotalPercent: msg.report.TotalPercent,
+			Files:        toCoverageRows(msg.report.Files),
+			Err:          msg.report.Err,
+		})
+		return m, nil
+
 	case fallback.ConfirmedMsg:
 		if !m.fallbackScreen.Active() || m.fallbackScreen.Phase() != fallback.PhasePrompt {
 			return m, nil
@@ -722,6 +870,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// The copy confirmation is transient: any keypress clears it before
+		// handling, so it lingers exactly until the user's next action (the
+		// Copy case below re-sets it after this clear).
+		m.copyNote = ""
+
 		// The environment picker's settings-module text input can
 		// legitimately contain any letter, including every single-letter
 		// global keybinding below (q/r/c/f/?) -- a dotted
@@ -750,6 +903,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Type != tea.KeyCtrlC && m.screen == ScreenVerbose && m.verboseScreen.Searching() {
 			var cmd tea.Cmd
 			m.verboseScreen, cmd = m.verboseScreen.Update(msg)
+			return m, cmd
+		}
+
+		// The Settings panel's add-a-base-class text input has the same
+		// collision risk as the picker/verbose inputs above: a class name
+		// can contain q/r/c/f/a/d and other global keybinding letters. While
+		// that input is focused, every key except ctrl+c routes straight to
+		// it, bypassing the global switch entirely.
+		if msg.Type != tea.KeyCtrlC && m.screen == ScreenSettings && m.settingsScreen.Editing() {
+			return m.routeSettings(msg)
+		}
+
+		// The Discovery tree's search input has the same collision risk: a
+		// query can contain any global keybinding letter. While it is focused,
+		// every key except ctrl+c routes straight to the tree.
+		if msg.Type != tea.KeyCtrlC && m.screen == ScreenDiscovery && m.discoveryState == discoveryReady && m.tree.Searching() {
+			var cmd tea.Cmd
+			m.tree, cmd = m.tree.Update(msg)
 			return m, cmd
 		}
 
@@ -783,6 +954,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Help):
 			m.help.ShowAll = !m.help.ShowAll
 			return m, nil
+		// Copy is a global yank, but only on the non-modal screens -- the
+		// blocking modals (DB-install and fallback confirms) use 'y' as their
+		// own confirm key, so it must pass through to them untouched.
+		case !isModal(m.screen) && key.Matches(msg, m.keys.Copy):
+			if content := m.copyableContent(); content != "" {
+				m.copyNote = "✓ copied to clipboard"
+				return m, copyToClipboardCmd(content)
+			}
+			m.copyNote = "nothing to copy here"
+			return m, nil
 		case m.screen != ScreenFallback && m.screen != ScreenEnginePicker && m.screen != ScreenProfilePicker && m.screen != ScreenDBInstallConfirm && key.Matches(msg, m.keys.NextScreen):
 			m.screen = m.screen.next()
 			return m, nil
@@ -797,6 +978,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.openDetailFromRunScreen()
 		case m.screen == ScreenRun && key.Matches(msg, m.keys.RerunFailed):
 			return m.rerunFailed()
+		case m.screen == ScreenRun && key.Matches(msg, m.keys.RerunSelected):
+			return m.rerunSelected()
 		case m.screen == ScreenVerbose && key.Matches(msg, m.keys.Back) && !m.verboseScreen.Searching():
 			m.screen = ScreenRun
 			return m, nil
@@ -866,6 +1049,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.historyScreen, cmd = m.historyScreen.Update(msg)
 			return m, cmd
+		case ScreenSettings:
+			return m.routeSettings(msg)
+		case ScreenCoverage:
+			var cmd tea.Cmd
+			m.coverageScreen, cmd = m.coverageScreen.Update(msg)
+			return m, cmd
 		case ScreenFallback:
 			var cmd tea.Cmd
 			m.fallbackScreen, cmd = m.fallbackScreen.Update(msg)
@@ -896,10 +1085,27 @@ func (m Model) startRunFromSelection() (tea.Model, tea.Cmd) {
 	}
 
 	selection := m.tree.SelectedLabels()
+	seed := selection
+	if len(selection) == 0 {
+		// No explicit selection means "run everything". Pass the discovered
+		// root module ids explicitly rather than an empty selection, so the
+		// engine loads each test module by its (import-correct) id instead of
+		// running its own directory-walk discovery -- which computes wrong
+		// module names for projects that add subdirectories to sys.path
+		// (discovery.source_roots), raising e.g. "module 'BackEnd.apps' has
+		// no attribute 'users'". With no discovered roots (empty tree) this
+		// stays empty, preserving the plain full-suite invocation. The run
+		// screen seeds NOTHING here (explicit empty seed) -- the coarse module
+		// labels would otherwise leave orphan Pending rows; per-test rows
+		// stream in as events arrive instead.
+		selection = m.tree.RootLabels()
+		seed = []string{}
+	}
 	m.runGen++
 	m.runStartErr = nil
 	m.runNote = ""
-	return m, startRunCmd(m.runner, selection, m.envProfile, m.runGen)
+	m.runStderr = ""
+	return m, startRunCmd(m.runner, selection, seed, m.envProfile, m.runGen)
 }
 
 // confirmEngineChoice reacts to the engine picker confirming a choice
@@ -973,7 +1179,8 @@ func (m Model) openDetailFromRunScreen() (tea.Model, tea.Cmd) {
 		// otherwise keep verbose.New's own sane default size (matches how
 		// tree.New's initial size is treated before the first
 		// WindowSizeMsg).
-		vs = vs.SetSize(m.width, treeViewHeight(m.height))
+		_, rightW := splitWidths(m.width)
+		vs = vs.SetSize(rightW, treeViewHeight(m.height))
 	}
 	m.verboseScreen = vs
 	m.screen = ScreenVerbose
@@ -999,9 +1206,34 @@ func (m Model) rerunFailed() (tea.Model, tea.Cmd) {
 	}
 
 	m.runNote = ""
+	m.runStderr = ""
 	m.runGen++
 	m.runStartErr = nil
-	return m, startRunCmd(m.runner, failed, m.envProfile, m.runGen)
+	return m, startRunCmd(m.runner, failed, failed, m.envProfile, m.runGen)
+}
+
+// rerunSelected re-runs exactly the test under the run screen's cursor,
+// whatever its outcome was -- the any-outcome counterpart to rerunFailed,
+// so iterating on a single green test no longer means walking back to the
+// discovery tree to re-select it. Gated to a terminal run state (the same
+// gate rerunFailed uses: never stack a second run on a live one).
+func (m Model) rerunSelected() (tea.Model, tea.Cmd) {
+	if m.runner == nil || !m.runScreen.State().IsTerminal() {
+		return m, nil
+	}
+
+	id := m.runScreen.SelectedID()
+	if id == "" {
+		m.runNote = "no test under the cursor to rerun"
+		return m, nil
+	}
+
+	selection := []string{id}
+	m.runNote = ""
+	m.runStderr = ""
+	m.runGen++
+	m.runStartErr = nil
+	return m, startRunCmd(m.runner, selection, selection, m.envProfile, m.runGen)
 }
 
 // cancelActiveRun marks the run screen's cancel-requested flag (so a
@@ -1011,12 +1243,90 @@ func (m Model) rerunFailed() (tea.Model, tea.Cmd) {
 // from the design. It is a no-op when no run is currently in flight.
 func (m Model) cancelActiveRun() (tea.Model, tea.Cmd) {
 	if m.runHandle == nil || m.runScreen.State() != runscreen.StateRunning {
+		// Stay silent-free: a cancel key that does nothing AND says nothing
+		// is indistinguishable from a broken cancel. Fast suites finish
+		// before the user's finger lands on 'c', so this is the common miss,
+		// not an exotic one.
+		m.runNote = "nothing to cancel: no run in flight"
 		return m, nil
 	}
 
 	var cmd tea.Cmd
 	m.runScreen, cmd = m.runScreen.Update(runscreen.CancelRequestedMsg{Gen: m.runGen})
 	return m, tea.Batch(cmd, cancelRunCmd(m.runHandle))
+}
+
+// copyableContent returns the plain text the Copy key should yank for the
+// current context: the open verbose detail on the Verbose screen, otherwise
+// an incomplete run's captured stderr (the traceback). "" means "nothing to
+// copy here".
+func (m Model) copyableContent() string {
+	if m.screen == ScreenVerbose {
+		return m.verboseScreen.PlainText()
+	}
+	if m.runStderr != "" {
+		return m.runStderr
+	}
+	return ""
+}
+
+// copiedMsg reports the outcome of a copy: whether the content was also
+// written to a fallback file (and where), for terminals that strip OSC52.
+type copiedMsg struct {
+	path string
+	err  error
+}
+
+// copyToClipboardCmd copies content two ways: (1) an OSC52 escape written to
+// os.Stderr (the same terminal, but NOT the stdout stream bubbletea's
+// renderer owns, so it never corrupts the frame) -- this reaches the local
+// clipboard even over SSH on OSC52-capable terminals (iTerm2, kitty,
+// WezTerm, recent tmux); and (2) a plain text file in the OS temp dir, a
+// universal fallback for terminals that strip OSC52 (e.g. some VS Code / web
+// proxy terminals) so there is ALWAYS a way to retrieve the text. It never
+// writes into the target project (temp dir only), honoring the "never touch
+// the user's project" invariant.
+func copyToClipboardCmd(content string) tea.Cmd {
+	return func() tea.Msg {
+		fmt.Fprint(os.Stderr, ansi.SetSystemClipboard(content))
+		path := filepath.Join(os.TempDir(), "django-test-tui-output.txt")
+		err := os.WriteFile(path, []byte(content), 0o644)
+		return copiedMsg{path: path, err: err}
+	}
+}
+
+// routeSettings forwards msg to the Settings panel and, if an edit mutated
+// the config, persists the whole overlay. When a discovery-affecting field
+// (source roots / test base classes) changed, it also applies that live and
+// re-runs discovery so the tree reflects it immediately; other fields are
+// saved to the overlay and take effect on the next launch.
+func (m Model) routeSettings(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	m.settingsScreen, cmd = m.settingsScreen.Update(msg)
+	if !m.settingsScreen.Changed() {
+		return m, cmd
+	}
+
+	values := m.settingsScreen.Values()
+	discoveryChanged := m.settingsScreen.DiscoveryChanged()
+	m.settingsScreen = m.settingsScreen.ClearChanged()
+	cmds := []tea.Cmd{cmd}
+
+	if m.settingsStore != nil {
+		cmds = append(cmds, persistSettingsCmd(m.settingsStore, values))
+
+		if discoveryChanged {
+			// Apply is synchronous (updates the in-memory engine so the next
+			// discovery uses the new roots/base classes); re-run discovery so
+			// the tree reflects it live.
+			m.settingsStore.ApplyDiscovery(values.SourceRoots, values.TestBaseClasses)
+			if m.discoverer != nil {
+				m.discoveryState = discoveryLoading
+				cmds = append(cmds, discoverCmd(m.discoverer))
+			}
+		}
+	}
+	return m, tea.Batch(cmds...)
 }
 
 // openHistoryDetail loads the currently-highlighted run's detail from the
@@ -1040,9 +1350,9 @@ func (m Model) closeHistoryDetail() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// treeViewHeight derives the tree component's visible window height from
-// the terminal height, reserving chromeLines for the tab bar/help footer.
-// It never returns less than 1.
+// treeViewHeight derives the active sub-model's visible window height from
+// the terminal height, reserving chromeLines for the tab bar, bordered
+// panel, and status bar. It never returns less than 1.
 func treeViewHeight(termHeight int) int {
 	h := termHeight - chromeLines
 	if h < 1 {
@@ -1051,30 +1361,166 @@ func treeViewHeight(termHeight int) int {
 	return h
 }
 
-// View satisfies tea.Model.
+// contentWidth derives the bordered panel's inner content width from the
+// terminal width, reserving 2 columns for the panel's left+right rounded
+// border. It never returns less than 1.
+func contentWidth(termWidth int) int {
+	w := termWidth - 2
+	if w < 1 {
+		return 1
+	}
+	return w
+}
+
+// splitWidths divides the terminal width into the two-panel dashboard's
+// left (Tests) and right (main view) INNER content widths. The left
+// sidebar takes ~2/5, the right main panel the rest; each reserves 2
+// columns for its own rounded border. Both are floored so a very narrow
+// terminal still yields positive widths.
+func splitWidths(termWidth int) (leftInner, rightInner int) {
+	leftOuter := termWidth * 2 / 5
+	if leftOuter < 14 {
+		leftOuter = 14
+	}
+	rightOuter := termWidth - leftOuter
+	if rightOuter < 10 {
+		rightOuter = 10
+	}
+	leftInner = leftOuter - 2
+	if leftInner < 1 {
+		leftInner = 1
+	}
+	rightInner = rightOuter - 2
+	if rightInner < 1 {
+		rightInner = 1
+	}
+	return leftInner, rightInner
+}
+
+// isModal reports whether s is one of the full-screen blocking modals
+// (fallback confirmation, engine/profile pickers, DB-install confirm) that
+// render as a single full-width panel rather than the two-panel dashboard.
+func isModal(s Screen) bool {
+	switch s {
+	case ScreenFallback, ScreenEnginePicker, ScreenProfilePicker, ScreenDBInstallConfirm:
+		return true
+	default:
+		return false
+	}
+}
+
+// tabScreens is the ordered set of screens shown in the tab bar (the
+// blocking modals -- fallback/engine/profile/DB-install -- are deliberately
+// excluded, matching the pre-existing tab bar).
+var tabScreens = []Screen{ScreenDiscovery, ScreenEnvironment, ScreenRun, ScreenVerbose, ScreenHistory, ScreenSettings, ScreenCoverage}
+
+// View satisfies tea.Model. Once a real tea.WindowSizeMsg has arrived it
+// renders the fullscreen, lipgloss-framed layout (colored tab bar + rounded
+// bordered content panel + status bar). Before any size is known (e.g. a
+// unit test that never sends a WindowSizeMsg), it falls back to the plain,
+// unframed stacking so those tests -- and the very first pre-size frame --
+// stay simple and stable.
 func (m Model) View() string {
-	var b strings.Builder
+	if m.width <= 0 || m.height <= 0 {
+		var b strings.Builder
+		b.WriteString(m.tabBar())
+		b.WriteString("\n\n")
+		b.WriteString(m.screenBody())
+		b.WriteString("\n")
+		b.WriteString(m.help.View(m.keys))
+		return b.String()
+	}
 
-	b.WriteString(m.tabBar())
-	b.WriteString("\n\n")
-	b.WriteString(m.screenBody())
-	b.WriteString("\n")
-	b.WriteString(m.help.View(m.keys))
+	tabs := m.tabBar()
+	statusText := m.help.View(m.keys)
+	if m.copyNote != "" {
+		statusText = m.copyNote + "  ·  " + statusText
+	}
+	status := theme.StatusBar(statusText)
 
-	return b.String()
+	// bodyH is the sub-model content height; +1 gives the panel its title
+	// row, and the Panel helper adds the 2 border rows on top -- so the
+	// whole frame (tabs + panel + status) fills exactly m.height.
+	bodyH := treeViewHeight(m.height)
+	panelH := bodyH + 1
+
+	var body string
+	if isModal(m.screen) {
+		// Full-screen single panel for the blocking modals.
+		body = theme.Panel(m.screen.label(), m.screenBody(), true, contentWidth(m.width), panelH)
+	} else {
+		// Two-panel dashboard: Tests sidebar (left) + the active main view
+		// (right). Focus (accent border) is on the Tests panel while the
+		// Discovery screen is active, otherwise on the right main panel --
+		// so tab-cycling the screens visibly moves focus from the sidebar
+		// into the successive main views and back.
+		leftW, rightW := splitWidths(m.width)
+		testsFocused := m.screen == ScreenDiscovery
+		left := theme.Panel("Tests", m.discoveryView(), testsFocused, leftW, panelH)
+		rightTitle, rightBody := m.mainRightView()
+		right := theme.Panel(rightTitle, rightBody, !testsFocused, rightW, panelH)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, left, right)
+	}
+
+	return lipgloss.JoinVertical(lipgloss.Left, tabs, body, status)
+}
+
+// mainRightView returns the title and body for the two-panel dashboard's
+// right (main) panel, chosen by the active screen. On the Discovery screen
+// -- when focus is on the Tests sidebar -- the right panel shows the live/
+// last Run results, so the user can browse and select tests on the left
+// while watching the run on the right (a lazygit-style dashboard).
+func (m Model) mainRightView() (title, body string) {
+	switch m.screen {
+	case ScreenEnvironment:
+		return "Environment", m.pickerScreen.View()
+	case ScreenVerbose:
+		return "Verbose", m.verboseScreen.View()
+	case ScreenHistory:
+		return "History", m.historyScreen.View()
+	case ScreenSettings:
+		return "Settings", m.settingsView()
+	case ScreenCoverage:
+		return "Coverage", m.coverageScreen.View()
+	default: // ScreenDiscovery and ScreenRun both show the run panel.
+		return "Run", m.runView()
+	}
+}
+
+// settingsView renders the Settings panel plus a trailing note if the last
+// overlay save failed (best-effort -- a failed save never blocks editing).
+func (m Model) settingsView() string {
+	view := m.settingsScreen.View()
+	if m.settingsErr != nil {
+		view += "\n" + theme.Fail("could not save settings: "+m.settingsErr.Error()) + "\n"
+	}
+	return view
 }
 
 func (m Model) tabBar() string {
-	screens := []Screen{ScreenDiscovery, ScreenEnvironment, ScreenRun, ScreenVerbose, ScreenHistory}
-	labels := make([]string, 0, len(screens))
-	for _, s := range screens {
+	if m.width <= 0 || m.height <= 0 {
+		// Pre-size fallback: keep the original plain-text tab bar so
+		// unframed unit tests see stable, un-styled output.
+		labels := make([]string, 0, len(tabScreens))
+		for _, s := range tabScreens {
+			if s == m.screen {
+				labels = append(labels, "["+s.label()+"]")
+			} else {
+				labels = append(labels, " "+s.label()+" ")
+			}
+		}
+		return strings.Join(labels, " ")
+	}
+
+	labels := make([]string, len(tabScreens))
+	active := 0
+	for i, s := range tabScreens {
+		labels[i] = s.label()
 		if s == m.screen {
-			labels = append(labels, "["+s.label()+"]")
-		} else {
-			labels = append(labels, " "+s.label()+" ")
+			active = i
 		}
 	}
-	return strings.Join(labels, " ")
+	return theme.TabBar(labels, active)
 }
 
 func (m Model) screenBody() string {
@@ -1097,6 +1543,10 @@ func (m Model) screenBody() string {
 		return m.envProfilePickerScreen.View()
 	case ScreenDBInstallConfirm:
 		return m.dbInstallScreen.View()
+	case ScreenSettings:
+		return m.settingsView()
+	case ScreenCoverage:
+		return m.coverageScreen.View()
 	default:
 		return ""
 	}
@@ -1109,6 +1559,11 @@ func (m Model) runView() string {
 	view := m.runScreen.View()
 	if m.runNote != "" {
 		view += m.runNote + "\n"
+	}
+	// On an incomplete run, show the captured process stderr (the traceback
+	// that explains why it died before run_end) so the failure is actionable.
+	if m.runStderr != "" {
+		view += "\n" + theme.Muted("process output (stderr):") + "\n" + theme.Fail(m.runStderr) + "\n"
 	}
 	return view
 }

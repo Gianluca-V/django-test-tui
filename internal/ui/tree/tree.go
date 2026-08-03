@@ -11,9 +11,11 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/discovery"
+	"github.com/gianluca-v/django-test-tui/internal/ui/theme"
 )
 
 // Kind identifies what a tree node represents. This is a type alias (not
@@ -75,30 +77,34 @@ type Row struct {
 // footer merges these with the global key map (see the bubbletea-tui
 // skill's "Keybinding help footer" decision gate).
 type KeyMap struct {
-	Up     key.Binding
-	Down   key.Binding
-	Toggle key.Binding
-	Select key.Binding
+	Up      key.Binding
+	Down    key.Binding
+	Toggle  key.Binding
+	Select  key.Binding
+	Search  key.Binding
+	FoldAll key.Binding
 }
 
 // DefaultKeyMap returns the tree component's default key bindings.
 func DefaultKeyMap() KeyMap {
 	return KeyMap{
-		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
-		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
-		Toggle: key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "expand/collapse")),
-		Select: key.NewBinding(key.WithKeys(" ", "x"), key.WithHelp("space", "select")),
+		Up:      key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
+		Down:    key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
+		Toggle:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "expand/collapse")),
+		Select:  key.NewBinding(key.WithKeys(" ", "x"), key.WithHelp("space", "select")),
+		Search:  key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "search")),
+		FoldAll: key.NewBinding(key.WithKeys("z"), key.WithHelp("z", "fold/unfold all")),
 	}
 }
 
 // ShortHelp satisfies help.KeyMap.
 func (k KeyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Up, k.Down, k.Toggle, k.Select}
+	return []key.Binding{k.Up, k.Down, k.Toggle, k.Select, k.Search, k.FoldAll}
 }
 
 // FullHelp satisfies help.KeyMap.
 func (k KeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{{k.Up, k.Down}, {k.Toggle, k.Select}}
+	return [][]key.Binding{{k.Up, k.Down}, {k.Toggle, k.Select}, {k.Search, k.FoldAll}}
 }
 
 // Model is the tree component's Bubble Tea model. It is a plain,
@@ -124,6 +130,15 @@ type Model struct {
 	offset int
 	height int
 
+	// search filters the visible rows to those matching (by label or id,
+	// case-insensitive) or having a matching descendant -- so a big suite is
+	// navigable by typing. searching is whether the input is focused; query
+	// is the active filter (retained after the input blurs, so a confirmed
+	// filter persists while you navigate/select the matches).
+	search    textinput.Model
+	searching bool
+	query     string
+
 	// flattenCount counts full rebuildFlat runs. It exists to let tests
 	// prove cursor movement does not trigger an O(total nodes) rebuild --
 	// it is not used by production logic.
@@ -142,10 +157,15 @@ type Model struct {
 // "ui/tree's rows are already a flattened []Node{ID,Depth,...} list ...
 // rendering is already depth-agnostic").
 func New(t discovery.Tree, height int) Model {
+	ti := textinput.New()
+	ti.Prompt = "search: "
+	ti.Placeholder = "filter tests..."
+
 	m := Model{
 		keys:   DefaultKeyMap(),
 		byID:   make(map[string]*node),
 		height: height,
+		search: ti,
 	}
 
 	for _, root := range t.Roots {
@@ -233,6 +253,22 @@ func (m Model) SelectedLabels() []string {
 	return out
 }
 
+// RootLabels returns the id of every top-level (root) node, in tree order.
+// It is the "run everything the tree shows" selection used when no explicit
+// selection is made: each root covers its whole subtree, so running these
+// labels runs all discovered tests. Passing them explicitly makes the engine
+// load each module by its discovery-computed (import-correct) id, instead of
+// delegating to the engine's own directory-walk discovery -- which computes
+// wrong module names for projects that add subdirectories to sys.path
+// (see discovery.source_roots and the "run all" path in the root model).
+func (m Model) RootLabels() []string {
+	labels := make([]string, 0, len(m.roots))
+	for _, r := range m.roots {
+		labels = append(labels, r.id)
+	}
+	return labels
+}
+
 func collectSelectedLabels(n *node, out *[]string) {
 	switch n.sel {
 	case Selected:
@@ -244,6 +280,12 @@ func collectSelectedLabels(n *node, out *[]string) {
 	}
 }
 
+// Searching reports whether the search input is focused. The root model
+// routes all keys to the tree while true (so a query letter that collides
+// with a global keybinding is typed, not acted on), mirroring the verbose/
+// settings inputs.
+func (m Model) Searching() bool { return m.searching }
+
 // Update handles a tea.Msg. Only tea.KeyMsg is currently handled; other
 // message types are ignored (returned unchanged), matching the
 // bubbletea-tui skill's per-sub-model routing contract.
@@ -253,7 +295,25 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.searching {
+		return m.updateSearching(keyMsg)
+	}
+
+	// Esc clears a confirmed (blurred) filter, so the full tree returns
+	// without re-entering the search input first.
+	if keyMsg.Type == tea.KeyEsc && m.query != "" {
+		m.query = ""
+		m.search.SetValue("")
+		m.rebuildFlat()
+		return m, nil
+	}
+
 	switch {
+	case key.Matches(keyMsg, m.keys.Search):
+		m.searching = true
+		return m, m.search.Focus()
+	case key.Matches(keyMsg, m.keys.FoldAll):
+		m.toggleFoldAll()
 	case key.Matches(keyMsg, m.keys.Down):
 		m.moveCursor(1)
 	case key.Matches(keyMsg, m.keys.Up):
@@ -267,14 +327,74 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateSearching handles keys while the search input is focused: enter
+// confirms the filter (keeps it, blurs the input so navigation/selection
+// works), esc clears the filter, and every other key edits the query and
+// re-filters live.
+func (m Model) updateSearching(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
+	switch keyMsg.Type {
+	case tea.KeyEnter:
+		m.searching = false
+		m.search.Blur()
+		return m, nil
+	case tea.KeyEsc:
+		m.searching = false
+		m.search.Blur()
+		m.search.SetValue("")
+		m.query = ""
+		m.rebuildFlat()
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.search, cmd = m.search.Update(keyMsg)
+	if q := m.search.Value(); q != m.query {
+		m.query = q
+		m.rebuildFlat()
+	}
+	return m, cmd
+}
+
+// toggleFoldAll collapses every collapsible node if any is currently
+// expanded, otherwise expands them all -- the "minimize every app to find a
+// test faster" fold/unfold-all toggle.
+func (m *Model) toggleFoldAll() {
+	anyExpanded := false
+	for _, n := range m.byID {
+		if len(n.children) > 0 && !n.collapsed {
+			anyExpanded = true
+			break
+		}
+	}
+	for _, n := range m.byID {
+		if len(n.children) > 0 {
+			n.collapsed = anyExpanded
+		}
+	}
+	m.rebuildFlat()
+}
+
 // View renders the currently-visible window.
 func (m Model) View() string {
 	rows := m.VisibleRows()
 
 	var b strings.Builder
+
+	// Search bar: the focused input while searching, or a compact filter
+	// indicator once a query is confirmed (blurred but still filtering).
+	if m.searching {
+		b.WriteString(m.search.View())
+		b.WriteString("\n")
+	} else if m.query != "" {
+		b.WriteString(theme.Muted("filter: "))
+		b.WriteString(m.query)
+		b.WriteString(theme.Muted(" (esc to clear)"))
+		b.WriteString("\n")
+	}
+
 	for i, r := range rows {
 		if m.offset+i == m.cursor {
-			b.WriteString("> ")
+			b.WriteString(theme.Cursor("> "))
 		} else {
 			b.WriteString("  ")
 		}
@@ -286,9 +406,9 @@ func (m Model) View() string {
 		case !r.HasChildren:
 			b.WriteString("  ")
 		case r.Collapsed:
-			b.WriteString("▶ ")
+			b.WriteString(theme.Muted("▶ "))
 		default:
-			b.WriteString("▼ ")
+			b.WriteString(theme.Muted("▼ "))
 		}
 
 		b.WriteString(r.Label)
@@ -300,9 +420,9 @@ func (m Model) View() string {
 func checkboxGlyph(s SelState) string {
 	switch s {
 	case Selected:
-		return "[x] "
+		return theme.Pass("[x] ")
 	case Partial:
-		return "[~] "
+		return theme.Skip("[~] ")
 	default:
 		return "[ ] "
 	}
@@ -432,8 +552,17 @@ func (m *Model) rebuildFlat() {
 	m.flattenCount++
 
 	m.flat = m.flat[:0]
-	for _, r := range m.roots {
-		m.flat = appendVisible(m.flat, r)
+	if m.query != "" {
+		// Filtered: show every node on a path to a match, expanding through
+		// collapse so matches are always visible.
+		needle := strings.ToLower(m.query)
+		for _, r := range m.roots {
+			m.flat = appendMatching(m.flat, r, needle)
+		}
+	} else {
+		for _, r := range m.roots {
+			m.flat = appendVisible(m.flat, r)
+		}
 	}
 
 	if m.cursor >= len(m.flat) {
@@ -453,6 +582,39 @@ func appendVisible(flat []*node, n *node) []*node {
 	}
 	for _, c := range n.children {
 		flat = appendVisible(flat, c)
+	}
+	return flat
+}
+
+// nodeMatches reports whether n's own label or id contains needle (already
+// lowercased).
+func nodeMatches(n *node, needle string) bool {
+	return strings.Contains(strings.ToLower(n.label), needle) ||
+		strings.Contains(strings.ToLower(n.id), needle)
+}
+
+// subtreeMatches reports whether n or any descendant matches needle.
+func subtreeMatches(n *node, needle string) bool {
+	if nodeMatches(n, needle) {
+		return true
+	}
+	for _, c := range n.children {
+		if subtreeMatches(c, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// appendMatching appends n and its descendants to flat only along paths that
+// lead to a match, ignoring collapse state (matches are always revealed).
+func appendMatching(flat []*node, n *node, needle string) []*node {
+	if !subtreeMatches(n, needle) {
+		return flat
+	}
+	flat = append(flat, n)
+	for _, c := range n.children {
+		flat = appendMatching(flat, c, needle)
 	}
 	return flat
 }

@@ -112,3 +112,37 @@ func TestResolveDefaultEnvProfile_MultipleProfiles_PicksFirstUntilPickerLands(t 
 		t.Fatalf("resolveDefaultEnvProfile() = %+v, want the first profile (%q) until PR5 wires the picker", got, "dev")
 	}
 }
+
+// TestDjangoParallelArgs covers the django.parallel -> argv-token translation:
+// empty means "off" (no flag), otherwise a single "--parallel=<v>" token.
+func TestDjangoParallelArgs(t *testing.T) {
+	if got := djangoParallelArgs(""); got != nil {
+		t.Errorf("djangoParallelArgs(\"\") = %v, want nil", got)
+	}
+	if got := djangoParallelArgs("auto"); !reflect.DeepEqual(got, []string{"--parallel=auto"}) {
+		t.Errorf("djangoParallelArgs(\"auto\") = %v, want [--parallel=auto]", got)
+	}
+	if got := djangoParallelArgs("4"); !reflect.DeepEqual(got, []string{"--parallel=4"}) {
+		t.Errorf("djangoParallelArgs(\"4\") = %v, want [--parallel=4]", got)
+	}
+}
+
+// TestProjectRunner_DjangoExtraArgs proves the parallel flag is prepended
+// before the configured test_args in the effective runner.Config.ExtraArgs,
+// and that a fully-unset runner contributes no ExtraArgs (nil).
+func TestProjectRunner_DjangoExtraArgs(t *testing.T) {
+	if got := (projectRunner{}).djangoExtraArgs(); got != nil {
+		t.Errorf("djangoExtraArgs() with nothing set = %v, want nil", got)
+	}
+
+	p := projectRunner{parallel: "auto", testArgs: []string{"--keepdb"}}
+	want := []string{"--parallel=auto", "--keepdb"}
+	if got := p.djangoExtraArgs(); !reflect.DeepEqual(got, want) {
+		t.Errorf("djangoExtraArgs() = %v, want %v", got, want)
+	}
+
+	only := projectRunner{testArgs: []string{"--keepdb"}}
+	if got := only.djangoExtraArgs(); !reflect.DeepEqual(got, []string{"--keepdb"}) {
+		t.Errorf("djangoExtraArgs() testArgs-only = %v, want [--keepdb]", got)
+	}
+}

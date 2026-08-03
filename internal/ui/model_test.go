@@ -379,13 +379,21 @@ func TestModel_ScreenCycling_NextAndPrev(t *testing.T) {
 		t.Fatalf("after 4 tabs, screen = %v, want ScreenHistory", m.screen)
 	}
 	m = next(m)
+	if m.screen != ScreenSettings {
+		t.Fatalf("after 5 tabs, screen = %v, want ScreenSettings", m.screen)
+	}
+	m = next(m)
+	if m.screen != ScreenCoverage {
+		t.Fatalf("after 6 tabs, screen = %v, want ScreenCoverage", m.screen)
+	}
+	m = next(m)
 	if m.screen != ScreenDiscovery {
-		t.Fatalf("after 5 tabs, screen = %v, want wraparound to ScreenDiscovery", m.screen)
+		t.Fatalf("after 7 tabs, screen = %v, want wraparound to ScreenDiscovery", m.screen)
 	}
 
 	m = prev(m)
-	if m.screen != ScreenHistory {
-		t.Fatalf("after 1 shift+tab from Discovery, screen = %v, want wraparound to ScreenHistory", m.screen)
+	if m.screen != ScreenCoverage {
+		t.Fatalf("after 1 shift+tab from Discovery, screen = %v, want wraparound to ScreenCoverage", m.screen)
 	}
 }
 
@@ -568,9 +576,11 @@ func TestModel_RunSelectedKey_StartsRunWithTreeSelection(t *testing.T) {
 }
 
 // TestModel_RunSelectedKey_EmptySelection_RunsEverything proves that
-// pressing 'r' with nothing selected in the tree runs the whole suite
-// (empty selection), matching internal/runner.Config.Selection's own
-// "empty means the full suite" contract.
+// pressing 'r' with nothing selected in the tree runs the whole suite -- now
+// by passing the discovered root module ids explicitly (rather than an empty
+// selection), so the engine loads each module by its import-correct id
+// instead of delegating to its own directory-walk discovery (which breaks
+// for sys.path-manipulating projects; see discovery.source_roots).
 func TestModel_RunSelectedKey_EmptySelection_RunsEverything(t *testing.T) {
 	runner := &fakeTestRunner{handle: newFakeRunHandle()}
 	m := readyModel(runner)
@@ -581,8 +591,10 @@ func TestModel_RunSelectedKey_EmptySelection_RunsEverything(t *testing.T) {
 	}
 	cmd()
 
-	if got := runner.lastSelection(); len(got) != 0 {
-		t.Fatalf("runner.lastSelection() = %v, want empty (full suite)", got)
+	// readyModel's tree is smallDiscoveredTree, whose single root module id
+	// is "app1.tests".
+	if got := runner.lastSelection(); len(got) != 1 || got[0] != "app1.tests" {
+		t.Fatalf("runner.lastSelection() = %v, want the discovered root labels [app1.tests]", got)
 	}
 }
 
@@ -706,6 +718,89 @@ func TestModel_CancelKey_NoOp_WhenNoRunActive(t *testing.T) {
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	if cmd != nil {
 		t.Fatalf("Update() on 'c' with no active run returned a non-nil cmd, want nil")
+	}
+}
+
+// TestModel_CancelKey_NoActiveRun_SurfacesNote proves the inert cancel is
+// not SILENT: a dead keypress with no explanation is indistinguishable from
+// a broken cancel, so the no-op must say why nothing happened.
+func TestModel_CancelKey_NoActiveRun_SurfacesNote(t *testing.T) {
+	runner := &fakeTestRunner{handle: newFakeRunHandle()}
+	m := readyModel(runner)
+
+	m, _ = pressRune(m, 'c')
+	if m.runNote == "" {
+		t.Fatal("runNote is empty after pressing 'c' with no run in flight, want an explanation")
+	}
+	if !strings.Contains(m.runNote, "no run in flight") {
+		t.Errorf("runNote = %q, want it to explain there is no run to cancel", m.runNote)
+	}
+}
+
+// TestModel_CancelKey_AfterRunFinished_SurfacesNote covers the case a user
+// actually hits on a fast suite: the run already reached a terminal state,
+// so 'c' has nothing to kill. It must explain that rather than look broken.
+func TestModel_CancelKey_AfterRunFinished_SurfacesNote(t *testing.T) {
+	m := runningModel(t, &fakeTestRunner{handle: newFakeRunHandle()})
+
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Closed: true})
+	m = updated.(Model)
+
+	m, _ = pressRune(m, 'c')
+	if !strings.Contains(m.runNote, "no run in flight") {
+		t.Errorf("runNote = %q, want an explanation that the run already finished", m.runNote)
+	}
+}
+
+// TestModel_RerunSelectedKey_RerunsRowUnderCursor covers re-running ANY
+// test, not just the failed ones: on a finished Run screen, 'R' re-runs
+// exactly the test under the cursor -- no trip back to the discovery tree.
+func TestModel_RerunSelectedKey_RerunsRowUnderCursor(t *testing.T) {
+	m := runningModel(t, &fakeTestRunner{handle: newFakeRunHandle()})
+
+	updated, _ := m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "app1.tests"},
+		{Event: pyshim.EventTestEnd, ID: "app1.tests", Outcome: pyshim.OutcomePass, DurationMs: 7},
+	}})
+	m = updated.(Model)
+	updated, _ = m.Update(runscreen.EventBatchMsg{Gen: m.runGen, Closed: true})
+	m = updated.(Model)
+
+	want := m.runScreen.SelectedID()
+	if want == "" {
+		t.Fatal("precondition: no row under the cursor on the run screen")
+	}
+
+	gen := m.runGen
+	m, cmd := pressRune(m, 'R')
+	if cmd == nil {
+		t.Fatal("pressing 'R' on a finished run returned a nil cmd, want a rerun dispatch")
+	}
+	if m.runGen != gen+1 {
+		t.Errorf("runGen = %d, want %d (a rerun must start a new generation)", m.runGen, gen+1)
+	}
+
+	started, ok := cmd().(runStartedMsg)
+	if !ok {
+		t.Fatalf("cmd() returned %T, want runStartedMsg", cmd())
+	}
+	if len(started.selection) != 1 || started.selection[0] != want {
+		t.Errorf("rerun selection = %v, want exactly [%q]", started.selection, want)
+	}
+}
+
+// TestModel_RerunSelectedKey_MidRun_IsIgnored proves 'R' cannot stack a
+// second run on top of one still in flight.
+func TestModel_RerunSelectedKey_MidRun_IsIgnored(t *testing.T) {
+	m := runningModel(t, &fakeTestRunner{handle: newFakeRunHandle()})
+
+	gen := m.runGen
+	m, cmd := pressRune(m, 'R')
+	if cmd != nil {
+		t.Error("pressing 'R' during a live run returned a cmd, want nil")
+	}
+	if m.runGen != gen {
+		t.Errorf("runGen = %d, want it unchanged at %d during a live run", m.runGen, gen)
 	}
 }
 

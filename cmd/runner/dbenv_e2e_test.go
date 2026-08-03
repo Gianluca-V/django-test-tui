@@ -149,7 +149,7 @@ func TestProjectRunner_Start_ComposePostgres_TCPWait_EnvInjection_E2E(t *testing
 
 	databaseURL := fmt.Sprintf("postgres://postgres:postgres@localhost:%d/testdb", hostPort)
 
-	holder, _ := resolveEngineSelection(dir, "")
+	holder, _ := resolveEngineSelection(dir, "", "", nil, nil)
 	envProfile := environment.Profile{
 		Name: "dbenv-e2e",
 		Providers: []config.ProviderSpec{

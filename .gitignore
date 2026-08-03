@@ -1,8 +1,15 @@
-# Binaries
+# Binaries. Root entries stay ANCHORED with a leading slash: a bare
+# "runner" would also match the cmd/runner and internal/runner packages
+# and silently drop new source files from commits.
 /runner
 /runner.exe
+/DjangoTestTUI
+/DjangoTestTUI.exe
 /bin/
 /dist/
+# A build copied next to the sample project for manual testing.
+/examples/*/DjangoTestTUI.exe
+/examples/*/runner.exe
 
 # Go
 *.test
@@ -27,3 +34,9 @@ Thumbs.db
 # Tooling metadata
 .atl/
 .codegraph/
+
+# Sample project local artifacts
+.venv/
+venv/
+.coverage
+.coverage.*

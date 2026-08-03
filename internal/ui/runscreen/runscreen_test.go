@@ -1,6 +1,7 @@
 package runscreen
 
 import (
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -14,6 +15,139 @@ func selectionRows(ids ...string) []Row {
 		rows[i] = Row{ID: id, Status: StatusPending}
 	}
 	return rows
+}
+
+func TestFormatDuration(t *testing.T) {
+	cases := map[int64]string{0: "", -3: "", 12: "12ms", 999: "999ms", 1000: "1.0s", 1500: "1.5s"}
+	for ms, want := range cases {
+		if got := formatDuration(ms); got != want {
+			t.Errorf("formatDuration(%d) = %q, want %q", ms, got, want)
+		}
+	}
+}
+
+// TestView_ShowsPerTestDurationAndTotal proves the run panel now renders
+// each finished test's duration and an aggregate total-time note -- the
+// timing the user asked for -- while keeping the "[PASS] <id>" prefix stable.
+func TestView_ShowsPerTestDurationAndTotal(t *testing.T) {
+	m := New([]string{"app.A.test_one"}, 1, make(chan pyshim.Event))
+	m = m.SetSize(80, 20)
+	m, _ = m.Update(EventBatchMsg{Gen: 1, Events: []pyshim.Event{
+		{Event: pyshim.EventSuiteBuilt, Total: 1},
+		{Event: pyshim.EventTestStart, ID: "app.A.test_one"},
+		{Event: pyshim.EventTestEnd, ID: "app.A.test_one", Outcome: pyshim.OutcomePass, DurationMs: 1500},
+	}})
+
+	view := m.View()
+	if !contains(view, "[PASS] app.A.test_one") {
+		t.Errorf("view missing stable glyph+id prefix; got:\n%s", view)
+	}
+	if !contains(view, "1.5s") {
+		t.Errorf("view missing per-test duration 1.5s; got:\n%s", view)
+	}
+	if !contains(view, "total") {
+		t.Errorf("view missing aggregate total-time note; got:\n%s", view)
+	}
+}
+
+// TestEffectiveCounts_DerivedForNonCompletedRun proves a run that never
+// received run_end (cancelled/incomplete) still reports accurate counts
+// tallied from its per-test rows -- what run history persists.
+func TestEffectiveCounts_DerivedForNonCompletedRun(t *testing.T) {
+	m := New([]string{"a", "b"}, 1, make(chan pyshim.Event))
+	m, _ = m.Update(EventBatchMsg{Gen: 1, Events: []pyshim.Event{
+		{Event: pyshim.EventTestEnd, ID: "a", Outcome: pyshim.OutcomePass},
+		{Event: pyshim.EventTestEnd, ID: "b", Outcome: pyshim.OutcomeFail},
+	}})
+	m.cancelRequested = true
+	m, _ = m.Update(EventBatchMsg{Gen: 1, Closed: true})
+
+	if m.State() != StateCancelled {
+		t.Fatalf("State() = %v, want StateCancelled", m.State())
+	}
+	got := m.EffectiveCounts()
+	if got.Passed != 1 || got.Failed != 1 {
+		t.Errorf("EffectiveCounts() = %+v, want Passed:1 Failed:1 derived from rows", got)
+	}
+}
+
+// TestWithParallelNotice_RendersHeadsUp proves a run marked as parallel shows
+// the degradation notice, while the default (serial) run does not -- so the
+// absent per-test durations read as an expected tradeoff, not a bug.
+func TestWithParallelNotice_RendersHeadsUp(t *testing.T) {
+	events := []pyshim.Event{
+		{Event: pyshim.EventSuiteBuilt, Total: 1},
+		{Event: pyshim.EventTestStart, ID: "app.A.test_one"},
+		{Event: pyshim.EventTestEnd, ID: "app.A.test_one", Outcome: pyshim.OutcomePass},
+	}
+
+	serial := New([]string{"app.A.test_one"}, 1, make(chan pyshim.Event)).SetSize(80, 20)
+	serial, _ = serial.Update(EventBatchMsg{Gen: 1, Events: events})
+	if contains(serial.View(), "parallel mode") {
+		t.Errorf("serial run must not show the parallel notice; got:\n%s", serial.View())
+	}
+
+	par := New([]string{"app.A.test_one"}, 1, make(chan pyshim.Event)).WithParallelNotice(true).SetSize(80, 20)
+	par, _ = par.Update(EventBatchMsg{Gen: 1, Events: events})
+	if !contains(par.View(), "parallel mode") {
+		t.Errorf("parallel run must show the degradation notice; got:\n%s", par.View())
+	}
+}
+
+func contains(s, sub string) bool { return len(s) >= len(sub) && (indexOf(s, sub) >= 0) }
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestGrouping_TogglesAndCollapsesByApp proves 'g' groups rows under
+// per-app headers, that a header shows its app + a done/total summary, and
+// that space folds a group (hiding its rows).
+func TestGrouping_TogglesAndCollapsesByApp(t *testing.T) {
+	m := New(nil, 1, make(chan pyshim.Event))
+	m = m.SetSize(80, 40)
+	m, _ = m.Update(EventBatchMsg{Gen: 1, Events: []pyshim.Event{
+		{Event: pyshim.EventTestEnd, ID: "users.tests.T.test_a", Outcome: pyshim.OutcomePass},
+		{Event: pyshim.EventTestEnd, ID: "users.tests.T.test_b", Outcome: pyshim.OutcomeFail},
+		{Event: pyshim.EventTestEnd, ID: "billing.tests.T.test_c", Outcome: pyshim.OutcomePass},
+	}})
+
+	// Flat by default: no app headers.
+	if got := m.View(); contains(got, "▼ users") || contains(got, "▼ billing") {
+		t.Fatalf("flat view unexpectedly shows app headers:\n%s", got)
+	}
+
+	// 'g' groups by app.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
+	grouped := m.View()
+	if !contains(grouped, "▼ users") || !contains(grouped, "▼ billing") {
+		t.Fatalf("grouped view missing app headers:\n%s", grouped)
+	}
+	if !contains(grouped, "(2/2)") { // users: 2 tests, both done
+		t.Errorf("grouped view missing users summary (2/2):\n%s", grouped)
+	}
+	if !contains(grouped, "test_a") {
+		t.Errorf("grouped view should show rows under an expanded app:\n%s", grouped)
+	}
+
+	// Cursor starts on the first header (users); space folds it, hiding its rows.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
+	folded := m.View()
+	if !contains(folded, "▶ users") {
+		t.Errorf("after space, users should be collapsed (▶):\n%s", folded)
+	}
+	if contains(folded, "test_a") {
+		t.Errorf("collapsed users group should hide its rows:\n%s", folded)
+	}
+	// billing stays expanded.
+	if !contains(folded, "test_c") {
+		t.Errorf("billing group should still show its rows:\n%s", folded)
+	}
 }
 
 func TestNew_SeedsRowsPendingFromSelection(t *testing.T) {
@@ -484,5 +618,45 @@ func TestModel_Completed_CountsOnlyTerminalRows(t *testing.T) {
 
 	if got := m.Completed(); got != 1 {
 		t.Fatalf("Completed() = %d, want 1 (only %q reached a terminal outcome)", got, "a")
+	}
+}
+
+// TestView_CancelRequested_ShowsCancellingHeader proves the gap between
+// "the user pressed c" and "the process actually died" is visible. Killing
+// a process tree and tearing Docker down is not instant, and a header still
+// claiming "running" through that window reads as a cancel that did nothing.
+func TestView_CancelRequested_ShowsCancellingHeader(t *testing.T) {
+	m := New([]string{"t"}, 3, make(chan pyshim.Event)).SetSize(80, 20)
+
+	if got := m.View(); strings.Contains(got, "cancelling") {
+		t.Fatalf("view already shows a cancelling header before any request; got:\n%s", got)
+	}
+
+	m, _ = m.Update(CancelRequestedMsg{Gen: 3})
+
+	view := m.View()
+	if !strings.Contains(view, "cancelling") {
+		t.Errorf("view after a cancel request = %q, want a 'cancelling' header", view)
+	}
+	if strings.Contains(view, "press c to cancel") {
+		t.Errorf("view still invites pressing c after a cancel request; got:\n%s", view)
+	}
+	if m.State() != StateRunning {
+		t.Errorf("State() = %v, want StateRunning still (the process has not exited yet)", m.State())
+	}
+}
+
+// TestView_Terminal_FooterAdvertisesRerunSelected proves the per-test rerun
+// key is discoverable: it lives in the run screen's own footer hints, the
+// only place a user looks for run-screen actions.
+func TestView_Terminal_FooterAdvertisesRerunSelected(t *testing.T) {
+	m := New([]string{"t"}, 1, make(chan pyshim.Event)).SetSize(80, 20)
+	m, _ = m.Update(EventBatchMsg{Gen: 1, Closed: true})
+
+	view := m.View()
+	// Spelled "shift+r", not a bare "R": the footer has to say how to TYPE
+	// the key, not just which character it produces.
+	if !strings.Contains(view, "shift+r to rerun") {
+		t.Errorf("terminal footer = %q, want it to advertise shift+r (rerun this test)", view)
 	}
 }

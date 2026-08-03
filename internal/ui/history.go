@@ -82,7 +82,7 @@ func buildRunRecord(selection []string, profile environment.Profile, startedAt t
 		})
 	}
 
-	counts := rs.Counts()
+	counts := rs.EffectiveCounts()
 	return persistence.RunRecord{
 		StartedAt:           startedAt,
 		DurationMs:          durationMs,

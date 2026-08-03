@@ -545,3 +545,72 @@ func TestModel_View_RendersPytestFunctionAndNestedClassWithoutCrashing(t *testin
 		}
 	}
 }
+
+func rowLabels(m Model) []string {
+	rows := m.VisibleRows()
+	labels := make([]string, len(rows))
+	for i, r := range rows {
+		labels[i] = r.Label
+	}
+	return labels
+}
+
+func typeQuery(m Model, s string) Model {
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	for _, r := range s {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	return m
+}
+
+// TestSearch_FiltersToMatchesAndAncestors proves typing a query narrows the
+// visible rows to matching nodes plus the ancestor path that reaches them,
+// revealing matches even under collapsed parents.
+func TestSearch_FiltersToMatchesAndAncestors(t *testing.T) {
+	m := New(smallFixtureTree(), 50)
+
+	m = typeQuery(m, "test_c")
+	if !m.Searching() {
+		t.Fatal("after '/', Searching() = false, want true")
+	}
+
+	got := rowLabels(m)
+	// Only app2's path to test_c should remain: app2/tests.py -> BarTest -> test_c.
+	want := []string{"app2/tests.py", "BarTest", "test_c"}
+	if len(got) != len(want) {
+		t.Fatalf("filtered rows = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("filtered rows = %v, want %v", got, want)
+		}
+	}
+
+	// Esc clears the filter -> the whole tree returns.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.Searching() {
+		t.Error("after esc, Searching() = true, want false")
+	}
+	if len(rowLabels(m)) <= len(want) {
+		t.Errorf("after clearing filter, only %d rows visible, want the full tree back", len(rowLabels(m)))
+	}
+}
+
+// TestFoldAll_TogglesEveryModule proves 'z' collapses every collapsible node
+// (so only top-level module rows show) and toggles back to fully expanded.
+func TestFoldAll_TogglesEveryModule(t *testing.T) {
+	m := New(smallFixtureTree(), 50)
+	expanded := len(rowLabels(m))
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("z")})
+	folded := rowLabels(m)
+	// Only the two module roots remain.
+	if len(folded) != 2 {
+		t.Fatalf("after fold-all, visible rows = %v, want just the 2 module roots", folded)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("z")})
+	if len(rowLabels(m)) != expanded {
+		t.Errorf("after unfold-all, visible rows = %d, want the original %d", len(rowLabels(m)), expanded)
+	}
+}

@@ -104,7 +104,7 @@ func testAutoDetectDiscoverRunFullPipeline(t *testing.T, venvPython string) {
 	writeFile(t, projectDir, "pytest.ini", "[pytest]\n")
 	writeFile(t, projectDir, "test_pipeline.py", fixtureFullPipelinePy)
 
-	result, err := Detect(projectDir)
+	result, err := Detect(projectDir, "")
 	if err != nil {
 		t.Fatalf("Detect() error = %v, want nil for a real pytest-only project", err)
 	}

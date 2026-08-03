@@ -77,16 +77,27 @@ runner
 
 The tool detects the project and engine, discovers the tests, and opens the TUI.
 
+No project handy? [`examples/sample-django`](examples/sample-django) is a
+ready-to-run Django project (3 apps, 18 tests, Postgres via Docker Compose) that
+exercises every feature — including a deliberate failure, error, and skip.
+
 | Key            | Action                                             |
 | -------------- | -------------------------------------------------- |
 | `↑`/`↓`        | Move the cursor in the test tree                   |
 | `space`        | Select / deselect a test, class, or module         |
-| `→`/`←`        | Expand / collapse                                  |
+| `enter`        | Expand / collapse the node under the cursor        |
+| `/`            | Search / filter the test tree (esc clears)         |
+| `z`            | Fold / unfold every app at once (find a test faster) |
 | `r`            | Run the current selection                          |
 | `c`            | Cancel the running suite                           |
 | `f`            | Re-run only the failed tests                       |
+| `shift+r`      | On the **Run** screen: re-run just the test under the cursor, whatever its outcome (put the cursor on a test row, not a group header) |
+| `g`            | On the **Run** screen: group results under collapsible per-app headers (`space` folds a group) |
 | `enter`        | Open the verbose detail pane for a test            |
-| `tab`          | Switch screens (tests / run / verbose / history)   |
+| `y`            | Copy the current output (incomplete-run stderr, or the open verbose detail) to the clipboard — works over SSH via OSC52 |
+| `tab` / `shift+tab` | Move focus between panels (tests ⇄ run/verbose/history/environment/settings) |
+| `a` / `d`      | On the **Settings** panel: add / remove a test base class |
+| `s`            | On the **Coverage** panel: cycle sort (worst-covered first ⇄ by path) |
 | `?`            | Toggle help                                        |
 | `q` / `ctrl+c` | Quit                                               |
 
@@ -101,29 +112,100 @@ For anything beyond the defaults, add a `runner.yaml` at your project root:
 project:
   engine: pytest            # django | pytest
 
+django:
+  # Override the management-command entrypoint filename. Defaults to manage.py;
+  # if that's absent the tool also auto-detects a main.py that calls
+  # execute_from_command_line. Set this only for a differently-named entrypoint.
+  manage_py: main.py
+
+  # Extra flags appended to `manage.py test`, e.g. --keepdb to reuse the test
+  # database between runs. One token per entry.
+  test_args:
+    - --keepdb
+
+  # Run the suite in parallel across worker processes -- a big speedup for
+  # large suites. "auto" = one worker per CPU, or a positive integer. TRADEOFF:
+  # in parallel mode Django replays each worker's results in the parent
+  # process, so per-test timing arrives as 0 and per-test captured stdout/stderr
+  # is untagged -- only outcomes, failure tracebacks, and the total stay
+  # accurate (the Run screen shows a heads-up when parallel is on). Requires the
+  # `tblib` package in your project's environment, or Django silently falls back
+  # to serial.
+  parallel: auto
+
+coverage:
+  # Measure line coverage: the Django run is wrapped in `python -m coverage
+  # run`, and a post-run `coverage json` report is shown in the Coverage tab
+  # (overall % + a sortable per-file breakdown, worst-covered first). Works with
+  # parallel runs too (coverage --parallel-mode + combine). Requires the
+  # `coverage` package in your project's environment.
+  enabled: true
+
+discovery:
+  # Extra test base-class names. Django discovery is a static AST scan (it never
+  # imports your project), so it treats a class as a test only if a DIRECT base
+  # name contains "TestCase" (TestCase, APITestCase, ...). If your tests inherit
+  # from a custom base whose name lacks "TestCase" (e.g. BaseServiceTest), the
+  # scanner can't follow that base's inheritance across files — declare it here.
+  # Supports multiple entries for projects mixing several bases.
+  test_base_classes:
+    - TestCase
+    - BaseServiceTest
+
+  # Directories the project adds to sys.path (e.g. a main.py doing
+  # sys.path.append("BackEnd/apps")). Discovery computes each test module's
+  # dotted id relative to the deepest matching source root, so ids match how
+  # your project imports them ("users.tests", not "BackEnd.apps.users.tests")
+  # and the run selection Django receives resolves instead of raising
+  # "module 'BackEnd.apps' has no attribute 'users'". Leave empty for a
+  # standard layout where manage.py sits at the import root.
+  source_roots:
+    - BackEnd/apps
+
+# You don't have to hand-edit this: the in-app Settings panel (last tab) edits
+# the engine, Django settings module + entrypoint, extra test flags, parallel
+# workers, coverage on/off, discovery source roots + test base classes, a quick DB setup
+# (Compose file/service + host/port, which generate a "database" profile with
+# compose + tcp_wait providers), and the guided DB install — all auto-saved to a runner.local.yaml overlay next to
+# this file. That overlay is merged on top of runner.yaml (granularly, so your
+# hand-written profiles/providers are never clobbered), so your config and its
+# comments are never touched. Commit runner.local.yaml to share it with your
+# team, or add it to .gitignore to keep it personal. Discovery-affecting edits
+# re-run discovery immediately; the rest apply on next launch.
+
 environment:
+  # Providers are defined once, by name, and referenced from profiles.
+  providers:
+    # Bring a Postgres container up before the run, tear it down after.
+    - name: pg-container
+      type: compose
+      compose_file: docker-compose.test.yml
+      services: [db]
+    # Wait until the DB accepts connections before tests start.
+    - name: wait-pg
+      type: tcp_wait
+      host: localhost
+      port: 5432
+    # Run migrations (anything Django/pytest doesn't already do for you).
+    - name: migrate
+      type: command
+      setup: python manage.py migrate
+
   # Named profiles compose an interpreter, a settings module, an ordered list of
-  # setup/teardown providers, and static env injected into the test run.
+  # provider names, and static env injected into the test run.
   profiles:
     - name: docker-pg
       settings_module: myapp.settings.test
       env:
-        DATABASE_URL: postgres://postgres:postgres@localhost:5432/test
-      providers:
-        # Bring a Postgres container up before the run, tear it down after.
-        - type: compose
-          file: docker-compose.test.yml
-          services: [db]
-        # Wait until the DB accepts connections before tests start.
-        - type: tcp_wait
-          host: localhost
-          port: 5432
-        # Run migrations (anything Django/pytest doesn't already do for you).
-        - type: command
-          command: python manage.py migrate
+        - DATABASE_URL=postgres://postgres:postgres@localhost:5432/test
+      providers: [pg-container, wait-pg, migrate]
 
   # Optional: if a required DB isn't running, print the exact install command
-  # for you to run yourself. The tool never runs privileged commands.
+  # for you to run yourself. The tool never runs privileged commands. The
+  # target is the selected profile's own tcp_wait provider -- and the prompt is
+  # skipped entirely for profiles that start their own database (any profile
+  # with a compose provider), since those are expected to be unreachable until
+  # the container is up.
   install:
     enabled: true
     engine: postgres
@@ -160,7 +242,7 @@ internal/orchestration provider model + pipeline (command/script/compose/tcp_wai
 internal/config       runner.yaml schema
 internal/persistence  SQLite run history
 internal/dbinstall    guided (never-executed) DB install commands
-internal/ui           Bubble Tea screens (tree, run, verbose, history, pickers)
+internal/ui           Bubble Tea screens (tree, run, verbose, history, coverage, settings, pickers)
 ```
 
 ## Development

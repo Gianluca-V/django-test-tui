@@ -11,10 +11,12 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gianluca-v/django-test-tui/internal/pyshim"
+	"github.com/gianluca-v/django-test-tui/internal/ui/theme"
 )
 
 // maxDrainPerCycle bounds how many buffered events WaitForEvents drains in
@@ -205,6 +207,25 @@ type Model struct {
 	index  map[string]int
 	cursor int
 
+	// offset/height window the visible slice of view items so a run with far
+	// more tests than fit on screen scrolls instead of overflowing the panel
+	// -- mirrors internal/ui/tree's own O(visible) windowing. width is
+	// retained for future truncation; both are set from the root model's
+	// tea.WindowSizeMsg via SetSize.
+	offset int
+	width  int
+	height int
+
+	// grouped toggles rendering the results grouped under collapsible
+	// per-app headers (key: 'g'); collapsed tracks which app groups are
+	// folded (key: space on a header). view is the flattened, currently-
+	// renderable item list (plain rows in flat mode; headers + expanded rows
+	// in grouped mode) the cursor indexes into -- rebuilt whenever rows,
+	// grouping, or collapse state change.
+	grouped   bool
+	collapsed map[string]bool
+	view      []viewItem
+
 	// details accumulates per-test capture (TestDetail) alongside rows, as
 	// the same events fold in -- the internal/ui/verbose detail pane reads
 	// this via Detail(id). Keyed by the same dotted-path id as rows/index.
@@ -217,7 +238,13 @@ type Model struct {
 	cancelRequested bool
 	counts          Counts
 
-	spinner spinner.Model
+	spinner  spinner.Model
+	progress progress.Model
+
+	// parallelNotice renders a one-line heads-up that this run executes under
+	// Django's --parallel, where per-test timing and per-test captured
+	// stdout/stderr are unavailable by design (see WithParallelNotice).
+	parallelNotice bool
 }
 
 // New starts a fresh run screen for a newly-dispatched run. gen identifies
@@ -235,11 +262,26 @@ func New(selection []string, gen int, events <-chan pyshim.Event) Model {
 		seededTotal: len(selection),
 		state:       StateRunning,
 		spinner:     spinner.New(spinner.WithSpinner(spinner.MiniDot)),
+		progress:    progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage()),
+		collapsed:   make(map[string]bool),
 	}
 	for _, id := range selection {
 		m.index[id] = len(m.rows)
 		m.rows = append(m.rows, Row{ID: id, Status: StatusPending})
 	}
+	m.rebuildView()
+	return m
+}
+
+// WithParallelNotice marks this run as executing under Django's `--parallel`,
+// in which per-test timing (duration_ms arrives as 0 -- the parent process
+// replays each worker's startTest/stopTest back-to-back) and per-test captured
+// stdout/stderr (workers write into the shared pipe untagged) are unavailable;
+// only outcomes, failure tracebacks, and the total are meaningful. When set,
+// View renders a one-line heads-up so the absent per-test durations read as an
+// expected tradeoff rather than a bug. Chained after New at the run's start.
+func (m Model) WithParallelNotice(active bool) Model {
+	m.parallelNotice = active
 	return m
 }
 
@@ -260,6 +302,36 @@ func (m Model) Rows() []Row {
 // Counts returns the run_end aggregate counters (zero value until run_end
 // arrives).
 func (m Model) Counts() Counts { return m.counts }
+
+// EffectiveCounts returns the authoritative run_end aggregate once a run has
+// Completed, or a best-effort tally derived from the per-test rows for a
+// Cancelled/Incomplete run (whose run_end never arrived). This is what run
+// history records, so a partial run still stores accurate pass/fail numbers
+// alongside its per-test results (spec change: history covers every terminal
+// run, not only completed ones).
+func (m Model) EffectiveCounts() Counts {
+	if m.state == StateCompleted {
+		return m.counts
+	}
+	var c Counts
+	for _, r := range m.rows {
+		switch r.Status {
+		case StatusPass:
+			c.Passed++
+		case StatusFail:
+			c.Failed++
+		case StatusError:
+			c.Errored++
+		case StatusSkip:
+			c.Skipped++
+		case StatusExpectedFailure:
+			c.ExpectedFailures++
+		case StatusUnexpectedSuccess:
+			c.UnexpectedSuccesses++
+		}
+	}
+	return c
+}
 
 // Total returns the authoritative suite total once suite_built has arrived,
 // or the seeded selection count until then (see design: NDJSON event
@@ -296,13 +368,85 @@ func (m Model) Detail(id string) (TestDetail, bool) {
 	return *d, true
 }
 
-// SelectedID returns the id of the row currently under the cursor, or ""
-// if there are no rows (including the zero-value Model).
+// viewItem is one renderable line: either a per-app group header (grouped
+// mode) or a reference to a row by index (rowIdx). The cursor indexes the
+// view slice, so both modes share one navigation/windowing code path.
+type viewItem struct {
+	header bool
+	app    string // set when header
+	rowIdx int    // valid when !header
+}
+
+// appOf derives a row's "app" group key from its dotted/pytest id: the first
+// path segment (e.g. "users" from "users.tests.UsersTest.test_login", or
+// "test_sample.py" from "test_sample.py::test_bare"). Falls back to the whole
+// id when it has no separator.
+func appOf(id string) string {
+	if i := strings.IndexAny(id, ".:"); i > 0 {
+		return id[:i]
+	}
+	return id
+}
+
+// rebuildView recomputes the flattened view item list from rows + grouping/
+// collapse state. Flat mode is a 1:1 row list (so every existing flat-mode
+// caller and test sees identical cursor/selection behavior); grouped mode
+// emits a header per app (in first-seen order) followed by that app's rows
+// unless the app is collapsed.
+func (m *Model) rebuildView() {
+	m.view = m.view[:0]
+	if !m.grouped {
+		for i := range m.rows {
+			m.view = append(m.view, viewItem{rowIdx: i})
+		}
+		m.clampCursor()
+		return
+	}
+
+	order := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, r := range m.rows {
+		a := appOf(r.ID)
+		if !seen[a] {
+			seen[a] = true
+			order = append(order, a)
+		}
+	}
+	for _, a := range order {
+		m.view = append(m.view, viewItem{header: true, app: a})
+		if m.collapsed[a] {
+			continue
+		}
+		for i, r := range m.rows {
+			if appOf(r.ID) == a {
+				m.view = append(m.view, viewItem{rowIdx: i})
+			}
+		}
+	}
+	m.clampCursor()
+}
+
+// clampCursor keeps the cursor within the current view bounds.
+func (m *Model) clampCursor() {
+	if m.cursor >= len(m.view) {
+		m.cursor = len(m.view) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+}
+
+// SelectedID returns the id of the row currently under the cursor, or "" if
+// the cursor is on a group header or there are no rows.
 func (m Model) SelectedID() string {
-	if m.cursor < 0 || m.cursor >= len(m.rows) {
+	if m.cursor < 0 || m.cursor >= len(m.view) {
 		return ""
 	}
-	return m.rows[m.cursor].ID
+	it := m.view[m.cursor]
+	if it.header {
+		return ""
+	}
+	return m.rows[it.rowIdx].ID
 }
 
 // FailedIDs returns the ids of every row in the rerun-failed failure set
@@ -368,6 +512,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		for _, ev := range msg.Events {
 			m.applyEvent(ev)
 		}
+		// New rows may have appeared (upsert) -- refresh the view so grouping
+		// and the cursor/window stay consistent.
+		m.rebuildView()
 
 		if msg.Closed {
 			m.finalizeTerminalState()
@@ -403,10 +550,24 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 				m.cursor--
 			}
 		case key.Matches(msg, m.keys.Down):
-			if m.cursor < len(m.rows)-1 {
+			if m.cursor < len(m.view)-1 {
 				m.cursor++
 			}
+		case msg.String() == "g":
+			// Toggle grouping results under collapsible per-app headers.
+			m.grouped = !m.grouped
+			m.cursor = 0
+			m.offset = 0
+			m.rebuildView()
+		case msg.String() == " ":
+			// Fold/unfold the app group under the cursor (grouped mode only).
+			if m.grouped && m.cursor >= 0 && m.cursor < len(m.view) && m.view[m.cursor].header {
+				app := m.view[m.cursor].app
+				m.collapsed[app] = !m.collapsed[app]
+				m.rebuildView()
+			}
 		}
+		m.clampOffset()
 		return m, nil
 	}
 
@@ -528,6 +689,74 @@ func statusFromOutcome(o pyshim.Outcome) Status {
 	}
 }
 
+// SetSize records the run screen's visible content window (from the root
+// model's tea.WindowSizeMsg) and re-clamps the scroll offset so the cursor
+// stays in view. rowsHeight reserves the header line (+ its blank line) and
+// the footer line (+ its blank line) that View renders around the row list.
+func (m Model) SetSize(width, height int) Model {
+	m.width = width
+	m.height = height
+	// Size the overall progress bar to the panel width (bounded so it never
+	// overflows a narrow right panel or degenerates on a tiny one).
+	barWidth := width
+	if barWidth > 60 {
+		barWidth = 60
+	}
+	if barWidth < 10 {
+		barWidth = 10
+	}
+	m.progress.Width = barWidth
+	m.clampOffset()
+	return m
+}
+
+// rowsHeight is how many test rows fit in the current window, after
+// reserving the 4 chrome lines View draws around them (header + blank,
+// blank + footer). Falls back to a sane default before the first size
+// arrives so a size-less unit test still renders every row.
+func (m Model) rowsHeight() int {
+	if m.height <= 0 {
+		return len(m.view)
+	}
+	// Reserve the 4 chrome lines View always draws (header + blank, blank +
+	// footer), plus one more for the parallel-mode notice line when shown.
+	chrome := 4
+	if m.parallelNotice {
+		chrome++
+	}
+	h := m.height - chrome
+	if h < 1 {
+		return 1
+	}
+	return h
+}
+
+// clampOffset keeps the scroll window containing the cursor and within the
+// row-list bounds -- mirrors internal/ui/tree.clampOffset.
+func (m *Model) clampOffset() {
+	h := m.rowsHeight()
+	if h <= 0 {
+		m.offset = 0
+		return
+	}
+	if m.cursor < m.offset {
+		m.offset = m.cursor
+	}
+	if m.cursor >= m.offset+h {
+		m.offset = m.cursor - h + 1
+	}
+	maxOffset := len(m.view) - h
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if m.offset > maxOffset {
+		m.offset = maxOffset
+	}
+	if m.offset < 0 {
+		m.offset = 0
+	}
+}
+
 // View renders the run screen.
 func (m Model) View() string {
 	if m.state == StateIdle {
@@ -536,47 +765,185 @@ func (m Model) View() string {
 
 	var b strings.Builder
 	b.WriteString(m.headerLine())
-	b.WriteString("\n\n")
-	for i, r := range m.rows {
+	b.WriteString("\n")
+	if bar := m.progressBar(); bar != "" {
+		b.WriteString(bar)
+		b.WriteString("\n")
+	}
+	if m.parallelNotice {
+		b.WriteString(theme.Muted("⚡ parallel mode: per-test timing & captured output are limited"))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+
+	// Window the view items: only [offset, offset+rowsHeight) render, so a
+	// run with more tests than fit on screen scrolls instead of overflowing.
+	h := m.rowsHeight()
+	start := m.offset
+	end := start + h
+	if end > len(m.view) {
+		end = len(m.view)
+	}
+	if start > end {
+		start = end
+	}
+	for i := start; i < end; i++ {
+		it := m.view[i]
 		if i == m.cursor {
-			b.WriteString("> ")
+			b.WriteString(theme.Cursor("> "))
 		} else {
 			b.WriteString("  ")
 		}
-		b.WriteString(r.Status.glyph())
+		if it.header {
+			arrow := "▼ "
+			if m.collapsed[it.app] {
+				arrow = "▶ "
+			}
+			b.WriteString(theme.Muted(arrow))
+			b.WriteString(theme.Text(it.app))
+			b.WriteString(theme.Muted(m.appSummary(it.app)))
+			b.WriteString("\n")
+			continue
+		}
+		r := m.rows[it.rowIdx]
+		if m.grouped {
+			b.WriteString("  ") // indent rows under their app header
+		}
+		b.WriteString(colorGlyph(r.Status))
 		b.WriteString(" ")
 		b.WriteString(r.ID)
+		// Per-test duration, dimmed and trailing so the glyph+id prefix that
+		// the rest of the app keys on stays byte-stable (only terminal rows
+		// have a meaningful duration; pending/running render none).
+		if d := formatDuration(r.DurationMs); d != "" {
+			b.WriteString("  ")
+			b.WriteString(theme.Muted(d))
+		}
 		b.WriteString("\n")
 	}
+
 	b.WriteString("\n")
 	b.WriteString(m.footerLine())
 	return b.String()
 }
 
+// appSummary renders a compact " (done/total)" count for an app group
+// header.
+func (m Model) appSummary(app string) string {
+	total, done := 0, 0
+	for _, r := range m.rows {
+		if appOf(r.ID) != app {
+			continue
+		}
+		total++
+		if r.Status.isTerminal() {
+			done++
+		}
+	}
+	return fmt.Sprintf("  (%d/%d)", done, total)
+}
+
+// progressBar renders the overall completion bar (bubbles/progress) once the
+// suite total is known, or "" before then (so an empty/idle run draws no bar).
+func (m Model) progressBar() string {
+	total := m.Total()
+	if total <= 0 {
+		return ""
+	}
+	ratio := float64(m.Completed()) / float64(total)
+	if ratio > 1 {
+		ratio = 1
+	}
+	return m.progress.ViewAs(ratio)
+}
+
+// totalTestMs sums every row's recorded duration -- the aggregate test
+// execution time shown in the header (distinct from wall-clock, which the
+// root model tracks for run history; this is the sum the user watches climb).
+func (m Model) totalTestMs() int64 {
+	var sum int64
+	for _, r := range m.rows {
+		sum += r.DurationMs
+	}
+	return sum
+}
+
+// formatDuration renders a millisecond duration compactly ("12ms", "1.4s"),
+// or "" for a non-positive (unrecorded) duration.
+func formatDuration(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", float64(ms)/1000)
+}
+
+// colorGlyph renders a status's bracketed glyph in its status color, so the
+// run list reads at a glance (green pass, red fail/error, amber skip/xfail,
+// cyan running).
+func colorGlyph(s Status) string {
+	g := s.glyph()
+	switch s {
+	case StatusPass:
+		return theme.Pass(g)
+	case StatusFail, StatusError:
+		return theme.Fail(g)
+	case StatusSkip, StatusExpectedFailure:
+		return theme.Skip(g)
+	case StatusRunning:
+		return theme.Running(g)
+	case StatusUnexpectedSuccess:
+		return theme.Fail(g)
+	default:
+		return theme.Muted(g)
+	}
+}
+
 func (m Model) headerLine() string {
 	switch m.state {
 	case StateRunning:
-		return fmt.Sprintf("%s running %d/%d", m.spinner.View(), m.Completed(), m.Total())
+		if m.cancelRequested {
+			// Between the keypress and the process actually dying there is
+			// real work: a process-tree kill, and (with a compose profile)
+			// a container teardown. Saying "running" through that window
+			// makes a working cancel look inert.
+			return fmt.Sprintf("%s cancelling…%s", m.spinner.View(), m.totalTimeSuffix())
+		}
+		return fmt.Sprintf("%s running %d/%d%s", m.spinner.View(), m.Completed(), m.Total(), m.totalTimeSuffix())
 	case StateCompleted:
 		return fmt.Sprintf(
-			"completed: %d passed, %d failed, %d errored, %d skipped, %d expected failures, %d unexpected successes",
-			m.counts.Passed, m.counts.Failed, m.counts.Errored, m.counts.Skipped, m.counts.ExpectedFailures, m.counts.UnexpectedSuccesses,
+			"completed: %d passed, %d failed, %d errored, %d skipped, %d expected failures, %d unexpected successes%s",
+			m.counts.Passed, m.counts.Failed, m.counts.Errored, m.counts.Skipped, m.counts.ExpectedFailures, m.counts.UnexpectedSuccesses, m.totalTimeSuffix(),
 		)
 	case StateCancelled:
-		return "cancelled"
+		return "cancelled" + m.totalTimeSuffix()
 	case StateIncomplete:
-		return "incomplete run: the process ended before run_end was received"
+		return "incomplete run: the process ended before run_end was received" + m.totalTimeSuffix()
 	default:
 		return ""
 	}
 }
 
+// totalTimeSuffix renders the trailing aggregate test-time note (" · 1.4s
+// total"), or "" when nothing has been timed yet -- appended so the leading
+// "running .../"completed:" text the e2e tests key on stays a stable prefix.
+func (m Model) totalTimeSuffix() string {
+	if d := formatDuration(m.totalTestMs()); d != "" {
+		return "  ·  " + d + " total"
+	}
+	return ""
+}
+
 func (m Model) footerLine() string {
 	switch {
+	case m.state == StateRunning && m.cancelRequested:
+		return "stopping the run and tearing the environment down…\n"
 	case m.state == StateRunning:
 		return "press c to cancel\n"
 	case m.state.IsTerminal():
-		return "press enter to inspect a test, f to rerun failed\n"
+		return "press enter to inspect a test, shift+r to rerun this test, f to rerun failed, g to group by app\n"
 	default:
 		return ""
 	}

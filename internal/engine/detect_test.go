@@ -15,7 +15,7 @@ func TestDetect_ManageOnly_AutoSelectsDjango(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "manage.py", "# manage.py\n")
 
-	got, err := Detect(dir)
+	got, err := Detect(dir, "")
 	if err != nil {
 		t.Fatalf("Detect() error = %v, want nil", err)
 	}
@@ -34,7 +34,7 @@ func TestDetect_PytestConfigOnly_AutoSelectsPytest(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "pytest.ini", "[pytest]\n")
 
-	got, err := Detect(dir)
+	got, err := Detect(dir, "")
 	if err != nil {
 		t.Fatalf("Detect() error = %v, want nil", err)
 	}
@@ -56,7 +56,7 @@ func TestDetect_ManageAndRealPytestConfig_Coexistence(t *testing.T) {
 	writeFile(t, dir, "manage.py", "# manage.py\n")
 	writeFile(t, dir, "pyproject.toml", "[tool.pytest.ini_options]\naddopts = \"-q\"\n")
 
-	got, err := Detect(dir)
+	got, err := Detect(dir, "")
 	if err != nil {
 		t.Fatalf("Detect() error = %v, want nil", err)
 	}
@@ -78,7 +78,7 @@ func TestDetect_ManageAndBareConftest_StaysDjango(t *testing.T) {
 	writeFile(t, dir, "manage.py", "# manage.py\n")
 	writeFile(t, dir, "conftest.py", "import pytest\n")
 
-	got, err := Detect(dir)
+	got, err := Detect(dir, "")
 	if err != nil {
 		t.Fatalf("Detect() error = %v, want nil", err)
 	}
@@ -96,8 +96,57 @@ func TestDetect_ManageAndBareConftest_StaysDjango(t *testing.T) {
 func TestDetect_NoMarkers_ReturnsError(t *testing.T) {
 	dir := t.TempDir()
 
-	_, err := Detect(dir)
+	_, err := Detect(dir, "")
 	if !errors.Is(err, discovery.ErrProjectNotFound) {
 		t.Fatalf("Detect() error = %v, want it to wrap %v", err, discovery.ErrProjectNotFound)
+	}
+}
+
+// TestDetect_ValidMainPyOnly_AutoSelectsDjango covers the manage.py-less
+// deployment this change targets: a project whose only Django entrypoint is
+// a main.py calling execute_from_command_line auto-selects Django, and the
+// resulting engine carries no override (empty ManagePy -- auto-resolution
+// found main.py on its own).
+func TestDetect_ValidMainPyOnly_AutoSelectsDjango(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "main.py", "from django.core.management import execute_from_command_line\nexecute_from_command_line([])\n")
+
+	got, err := Detect(dir, "")
+	if err != nil {
+		t.Fatalf("Detect() error = %v, want nil for a valid main.py project", err)
+	}
+	if got.Coexistence {
+		t.Fatal("Detect().Coexistence = true, want false for a main.py-only Django project")
+	}
+	dj, ok := got.Engine.(Django)
+	if !ok {
+		t.Fatalf("Detect().Engine = %+v, want a Django engine", got.Engine)
+	}
+	if dj.ManagePy != "" {
+		t.Errorf("Django.ManagePy = %q, want empty (auto-resolved main.py, no override)", dj.ManagePy)
+	}
+}
+
+// TestDetect_ConfiguredManagePy_CarriesOverrideIntoEngine proves the
+// django.manage_py override both makes an otherwise-undetectable entrypoint
+// count as Django AND is threaded into the returned Django engine so its
+// FindRoot/Entrypoint honor it.
+func TestDetect_ConfiguredManagePy_CarriesOverrideIntoEngine(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "run.py", "# custom entrypoint, no auto-detect signal\n")
+
+	got, err := Detect(dir, "run.py")
+	if err != nil {
+		t.Fatalf("Detect() error = %v, want nil with a configured entrypoint", err)
+	}
+	dj, ok := got.Engine.(Django)
+	if !ok {
+		t.Fatalf("Detect().Engine = %+v, want a Django engine", got.Engine)
+	}
+	if dj.ManagePy != "run.py" {
+		t.Errorf("Django.ManagePy = %q, want %q", dj.ManagePy, "run.py")
+	}
+	if entry, err := dj.Entrypoint(dir); err != nil || entry != "run.py" {
+		t.Errorf("Django.Entrypoint() = (%q, %v), want (%q, nil)", entry, err, "run.py")
 	}
 }

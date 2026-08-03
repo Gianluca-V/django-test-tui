@@ -93,7 +93,7 @@ func TestProjectRunner_Start_ZeroProviders_NonRegression_RealSpawn(t *testing.T)
 	dir := t.TempDir()
 	writeWiringFastExitManagePy(t, dir)
 
-	holder, _ := resolveEngineSelection(dir, "")
+	holder, _ := resolveEngineSelection(dir, "", "", nil, nil)
 	r := projectRunner{dir: dir, holder: holder} // envProfile zero value: no providers
 
 	profile := environment.Profile{Interpreter: environment.Interpreter{Path: pythonExe, Source: "e2e"}}
@@ -141,7 +141,7 @@ func TestProjectRunner_Start_WithCommandProvider_SetupBeforeRunTeardownAfter(t *
 	markerPath := filepath.Join(dir, "marker.txt")
 	setupCmd, teardownCmd := markerFileCommands(markerPath)
 
-	holder, _ := resolveEngineSelection(dir, "")
+	holder, _ := resolveEngineSelection(dir, "", "", nil, nil)
 	envProfile := environment.Profile{
 		Name: "e2e",
 		Providers: []config.ProviderSpec{
@@ -213,7 +213,7 @@ func TestProjectRunner_Start_UsesHolderSelectedProfile_NotDefault_RealSpawn(t *t
 	markerPath := filepath.Join(dir, "marker.txt")
 	setupCmd, teardownCmd := markerFileCommands(markerPath)
 
-	holder, _ := resolveEngineSelection(dir, "")
+	holder, _ := resolveEngineSelection(dir, "", "", nil, nil)
 	devProfile := environment.Profile{Name: "dev"} // no providers -- the interim default
 	ciProfile := environment.Profile{
 		Name: "ci",

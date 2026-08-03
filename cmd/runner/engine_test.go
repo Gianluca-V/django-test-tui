@@ -23,7 +23,7 @@ func TestResolveEngineSelection_ManageOnly_NoChoicesDjango(t *testing.T) {
 	dir := t.TempDir()
 	writeEngineTestFile(t, dir, "manage.py", "# manage.py\n")
 
-	holder, choices := resolveEngineSelection(dir, "")
+	holder, choices := resolveEngineSelection(dir, "", "", nil, nil)
 
 	if len(choices) != 0 {
 		t.Fatalf("resolveEngineSelection() choices = %v, want none for a pure-Django project", choices)
@@ -43,7 +43,7 @@ func TestResolveEngineSelection_PytestOnly_NoChoicesPytest(t *testing.T) {
 	dir := t.TempDir()
 	writeEngineTestFile(t, dir, "pytest.ini", "[pytest]\n")
 
-	holder, choices := resolveEngineSelection(dir, "")
+	holder, choices := resolveEngineSelection(dir, "", "", nil, nil)
 
 	if len(choices) != 0 {
 		t.Fatalf("resolveEngineSelection() choices = %v, want none for a pure-pytest project", choices)
@@ -66,7 +66,7 @@ func TestResolveEngineSelection_Coexistence_ReturnsChoicesAndUnsetHolder(t *test
 	writeEngineTestFile(t, dir, "manage.py", "# manage.py\n")
 	writeEngineTestFile(t, dir, "pytest.ini", "[pytest]\n")
 
-	holder, choices := resolveEngineSelection(dir, "")
+	holder, choices := resolveEngineSelection(dir, "", "", nil, nil)
 
 	if len(choices) != 2 {
 		t.Fatalf("resolveEngineSelection() choices = %v, want 2 (django, pytest)", choices)
@@ -85,7 +85,7 @@ func TestResolveEngineSelection_ProjectEngineOverride_SkipsDetect(t *testing.T) 
 	writeEngineTestFile(t, dir, "manage.py", "# manage.py\n")
 	writeEngineTestFile(t, dir, "pytest.ini", "[pytest]\n")
 
-	holder, choices := resolveEngineSelection(dir, "pytest")
+	holder, choices := resolveEngineSelection(dir, "pytest", "", nil, nil)
 
 	if len(choices) != 0 {
 		t.Fatalf("resolveEngineSelection() choices = %v, want none when project.engine overrides", choices)
@@ -105,7 +105,7 @@ func TestResolveEngineSelection_ProjectEngineOverrideDjango_SkipsDetect(t *testi
 	dir := t.TempDir()
 	writeEngineTestFile(t, dir, "pytest.ini", "[pytest]\n")
 
-	holder, choices := resolveEngineSelection(dir, "django")
+	holder, choices := resolveEngineSelection(dir, "django", "", nil, nil)
 
 	if len(choices) != 0 {
 		t.Fatalf("resolveEngineSelection() choices = %v, want none when project.engine overrides", choices)
@@ -127,7 +127,7 @@ func TestResolveEngineSelection_ProjectEngineOverrideDjango_SkipsDetect(t *testi
 func TestResolveEngineSelection_NoMarkers_DefaultsDjangoNoChoices(t *testing.T) {
 	dir := t.TempDir()
 
-	holder, choices := resolveEngineSelection(dir, "")
+	holder, choices := resolveEngineSelection(dir, "", "", nil, nil)
 
 	if len(choices) != 0 {
 		t.Fatalf("resolveEngineSelection() choices = %v, want none when no markers are present", choices)

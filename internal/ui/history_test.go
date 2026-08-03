@@ -182,7 +182,11 @@ func TestModel_RunCompleted_PersistsRunAndRefreshesHistory(t *testing.T) {
 	}
 }
 
-func TestModel_RunCancelled_DoesNotPersist(t *testing.T) {
+// TestModel_RunCancelled_PersistsPartialResults covers the behavior change
+// (user request): a cancelled run must ALSO be persisted, with whatever
+// per-test results it produced before cancellation, so the history keeps
+// every executed test -- not only fully-completed runs.
+func TestModel_RunCancelled_PersistsPartialResults(t *testing.T) {
 	store := &fakeStore{}
 	m := NewModel(fakeDiscoverer{}, &fakeTestRunner{}).WithStore(store).withClock(fixedClock(time.Now()))
 
@@ -190,12 +194,13 @@ func TestModel_RunCancelled_DoesNotPersist(t *testing.T) {
 	updated, _ := m.Update(runStartedMsg{gen: 0, selection: []string{"a"}, handle: handle})
 	m = updated.(Model)
 
-	// Cancel (via the same root-level cancelActiveRun the 'c' keybinding
-	// uses -- it both flags cancelRequested on the run screen and
-	// dispatches the cancel tea.Cmd), then close the channel with no
-	// run_end. This resolves to StateCancelled (see
-	// runscreen.finalizeTerminalState), which task 2.x's calling prompt
-	// explicitly says must NOT be persisted.
+	// One test finished before the user cancels, then the channel closes
+	// with no run_end -> StateCancelled with one recorded result.
+	updated, _ = m.Update(runscreen.EventBatchMsg{Gen: 0, Events: []pyshim.Event{
+		{Event: pyshim.EventTestStart, ID: "a"},
+		{Event: pyshim.EventTestEnd, ID: "a", Outcome: pyshim.OutcomePass, DurationMs: 5},
+	}})
+	m = updated.(Model)
 	updated, _ = m.cancelActiveRun()
 	m = updated.(Model)
 	updated, cmd := m.Update(runscreen.EventBatchMsg{Gen: 0, Closed: true})
@@ -207,12 +212,23 @@ func TestModel_RunCancelled_DoesNotPersist(t *testing.T) {
 		drainCmd(t, cmd)
 	}
 
-	if len(store.savedRuns()) != 0 {
-		t.Errorf("store.savedRuns() len = %d, want 0 -- a cancelled run must not be persisted", len(store.savedRuns()))
+	saved := store.savedRuns()
+	if len(saved) != 1 {
+		t.Fatalf("store.savedRuns() len = %d, want 1 -- a cancelled run must now be persisted", len(saved))
+	}
+	// The derived summary reflects the one test that ran (EffectiveCounts).
+	if saved[0].Passed != 1 {
+		t.Errorf("saved cancelled run Passed = %d, want 1 (derived from rows)", saved[0].Passed)
+	}
+	if len(saved[0].TestResults) != 1 {
+		t.Errorf("saved cancelled run TestResults len = %d, want 1", len(saved[0].TestResults))
 	}
 }
 
-func TestModel_RunIncomplete_DoesNotPersist(t *testing.T) {
+// TestModel_RunIncomplete_PersistsPartialResults is the companion: an
+// incomplete run (channel closed with no run_end, no cancel) is also
+// persisted now.
+func TestModel_RunIncomplete_PersistsPartialResults(t *testing.T) {
 	store := &fakeStore{}
 	m := NewModel(fakeDiscoverer{}, &fakeTestRunner{}).WithStore(store).withClock(fixedClock(time.Now()))
 
@@ -220,9 +236,6 @@ func TestModel_RunIncomplete_DoesNotPersist(t *testing.T) {
 	updated, _ := m.Update(runStartedMsg{gen: 0, selection: []string{"a"}, handle: handle})
 	m = updated.(Model)
 
-	// Channel closes without run_end and without a cancel request --
-	// StateIncomplete (a crash, not a fallback case per design). Must not
-	// be persisted either.
 	updated, cmd := m.Update(runscreen.EventBatchMsg{Gen: 0, Closed: true})
 	m = updated.(Model)
 	if m.runScreen.State() != runscreen.StateIncomplete {
@@ -232,8 +245,8 @@ func TestModel_RunIncomplete_DoesNotPersist(t *testing.T) {
 		drainCmd(t, cmd)
 	}
 
-	if len(store.savedRuns()) != 0 {
-		t.Errorf("store.savedRuns() len = %d, want 0 -- an incomplete run must not be persisted", len(store.savedRuns()))
+	if len(store.savedRuns()) != 1 {
+		t.Errorf("store.savedRuns() len = %d, want 1 -- an incomplete run must now be persisted", len(store.savedRuns()))
 	}
 }
 

@@ -43,7 +43,7 @@ func (d realProjectDiscoverer) Discover() (discovery.Tree, error) {
 		return discovery.Tree{}, err
 	}
 	interp := interps[0]
-	return discovery.Scan(discovery.Interpreter{Path: interp.Path, Args: interp.Args}, root)
+	return discovery.Scan(discovery.Interpreter{Path: interp.Path, Args: interp.Args}, root, nil, nil)
 }
 
 type realProjectRunner struct {

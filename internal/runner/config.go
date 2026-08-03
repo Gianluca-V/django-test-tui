@@ -75,6 +75,52 @@ type Config struct {
 	// Invocation's doc comment for the zero-behavior contract this
 	// depends on.
 	Invocation Invocation
+
+	// Entrypoint is the Django management-command filename to invoke (the
+	// script argument before "test", e.g. "manage.py" or a hand-rolled
+	// "main.py" that calls execute_from_command_line). Empty defaults to
+	// "manage.py", preserving the exact pre-existing argv for every caller
+	// that does not set it. Only the built-in Django body reads this; a
+	// non-nil Invocation (e.g. pytest) builds its own argv and ignores it.
+	Entrypoint string
+
+	// ExtraArgs are extra flags appended to the built-in Django `manage.py
+	// test` invocation (and fallback re-run) -- e.g. ["--keepdb"] (from
+	// runner.yaml's django.test_args). Placed after the runner's own flags
+	// and before the selection. Empty adds nothing; a non-nil Invocation
+	// (pytest) ignores it.
+	ExtraArgs []string
+
+	// Coverage, when non-nil, wraps the built-in Django invocation in `python
+	// -m coverage run` so a post-run `coverage json` can report line coverage
+	// (see CoverageConfig). Nil means no coverage (zero overhead, byte-identical
+	// argv). Only the built-in Django body honors it; a non-nil Invocation
+	// (pytest) ignores it, and the fallback re-run never wraps (coverage there
+	// would only complicate the text parse).
+	Coverage *CoverageConfig
+}
+
+// CoverageConfig parameterizes the `coverage run` wrapper prepended to the
+// Django invocation when Config.Coverage is set.
+type CoverageConfig struct {
+	// DataFile is the --data-file path coverage writes to -- a temp file kept
+	// out of the user's project so a run never litters a stray .coverage there.
+	DataFile string
+
+	// ParallelMode adds `--parallel-mode` so coverage measures Django's
+	// `--parallel` worker subprocesses too (each writes a data-file suffix the
+	// post-run `coverage combine` merges). Set when the run is itself parallel.
+	ParallelMode bool
+}
+
+// entrypointOrDefault returns c.Entrypoint, defaulting to "manage.py" when
+// unset so the built-in Django argv is byte-identical to its historical
+// form for every caller that never sets Entrypoint.
+func (c Config) entrypointOrDefault() string {
+	if c.Entrypoint == "" {
+		return "manage.py"
+	}
+	return c.Entrypoint
 }
 
 // Args assembles the full test-run invocation argv (excluding the
@@ -144,14 +190,33 @@ func (c Config) ParseFallback(r io.Reader) (textparse.Summary, error) {
 // reused verbatim as the nil-Invocation default without duplicating the
 // argv-assembly logic.
 func djangoArgs(c Config) []string {
-	args := make([]string, 0, len(c.InterpreterArgs)+4+len(c.Selection))
+	args := make([]string, 0, len(c.InterpreterArgs)+9+len(c.Selection))
 	args = append(args, c.InterpreterArgs...)
+	// When coverage is requested, wrap the whole `manage.py test ...` command
+	// in `python -m coverage run --data-file=<f> [--parallel-mode]` so line
+	// coverage is measured across the entire process (and, with --parallel-mode,
+	// across Django's worker subprocesses). The dup'd NDJSON protocol channel
+	// (os.dup(1) in the shim) is unaffected -- verified against real Django.
+	if c.Coverage != nil {
+		args = append(args, "-m", "coverage", "run", "--data-file="+c.Coverage.DataFile)
+		if c.Coverage.ParallelMode {
+			args = append(args, "--parallel-mode")
+		}
+	}
 	args = append(args,
-		"manage.py",
+		c.entrypointOrDefault(),
 		"test",
 		"--testrunner="+pyshim.TestRunnerArg(c.Extracted.PackageName),
 		"-v0",
+		// The runner spawns Django with no interactive TTY, so it must never
+		// block on (or fail against) Django's "the test database already
+		// exists -- destroy it?" prompt. --noinput auto-destroys and recreates
+		// a leftover test DB (e.g. one orphaned by a previously cancelled or
+		// crashed run), which would otherwise raise ProgrammingError:
+		// "database ... already exists" and break every subsequent run.
+		"--noinput",
 	)
+	args = append(args, c.ExtraArgs...)
 	return append(args, c.Selection...)
 }
 
@@ -180,8 +245,12 @@ func djangoEnv(c Config) []string {
 // djangoFallbackArgs is the built-in Django body for Config.FallbackArgs --
 // see FallbackArgs's doc comment.
 func djangoFallbackArgs(c Config) []string {
-	args := make([]string, 0, len(c.InterpreterArgs)+2+len(c.Selection))
+	args := make([]string, 0, len(c.InterpreterArgs)+3+len(c.Selection))
 	args = append(args, c.InterpreterArgs...)
-	args = append(args, "manage.py", "test")
+	// --noinput for the same non-interactive reason as djangoArgs: the
+	// degraded fallback re-run must also never block on / fail against the
+	// "test database already exists" prompt.
+	args = append(args, c.entrypointOrDefault(), "test", "--noinput")
+	args = append(args, c.ExtraArgs...)
 	return append(args, c.Selection...)
 }
