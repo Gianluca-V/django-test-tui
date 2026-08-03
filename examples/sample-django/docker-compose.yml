@@ -1,0 +1,26 @@
+# Postgres for the sample project. The runner.yaml "postgres" profile brings
+# this up before the suite (compose provider) and tears it down after.
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: sample-django-db
+    environment:
+      POSTGRES_DB: sampledb
+      POSTGRES_USER: sample
+      POSTGRES_PASSWORD: sample
+    # Published on a NON-standard host port on purpose: 5432 is very often
+    # already taken by a Postgres installed on the machine, and on Windows a
+    # second listener on the same port is allowed -- the connection then
+    # silently lands on the local server, which has no "sample" role, and the
+    # run dies with an authentication error that looks like a config bug.
+    ports:
+      - "55432:5432"
+    # The test database lives and dies with the run, so keep it in RAM: it
+    # makes repeated runs noticeably faster and leaves no volume behind.
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sample -d sampledb"]
+      interval: 2s
+      timeout: 3s
+      retries: 15

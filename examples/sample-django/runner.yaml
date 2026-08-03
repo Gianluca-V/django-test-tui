@@ -1,0 +1,74 @@
+# django-test-tui configuration for the sample project.
+#
+# Launch the TUI from this directory and pick a profile:
+#   postgres-compose -- brings the Compose Postgres up, waits for it, runs the
+#                       suite, tears the container down afterwards.
+#   postgres-local   -- assumes the sample database is already reachable and
+#                       only waits for the port (no Docker involved).
+#
+# NOTE the host port is 55432, not 5432: a Postgres installed on the machine
+# very often owns 5432 already, and connecting there would hit that server
+# (which has no "sample" role) instead of the container.
+
+project:
+  engine: django
+
+django:
+  settings_module: config.settings
+
+  # Uncomment to exercise parallel execution. Requires tblib (already in
+  # requirements.txt). The run screen shows a heads-up because Django replays
+  # worker results in the parent process: per-test timing arrives as 0 and
+  # per-test captured output is untagged.
+  # parallel: auto
+
+# The Coverage tab measures line coverage (requires the coverage package,
+# already in requirements.txt). Set to false to turn it off.
+coverage:
+  enabled: true
+
+environment:
+  providers:
+    - name: postgres-compose
+      type: compose
+      compose_file: docker-compose.yml
+      services: [db]
+      wait_timeout: 90s
+      down_timeout: 20s
+
+    - name: wait-postgres
+      type: tcp_wait
+      host: 127.0.0.1
+      port: 55432
+      interval: 500ms
+      timeout: 60s
+
+  profiles:
+    - name: postgres-compose
+      settings_module: config.settings
+      providers: [postgres-compose, wait-postgres]
+      env:
+        - POSTGRES_DB=sampledb
+        - POSTGRES_USER=sample
+        - POSTGRES_PASSWORD=sample
+        - POSTGRES_HOST=127.0.0.1
+        - POSTGRES_PORT=55432
+
+    - name: postgres-local
+      settings_module: config.settings
+      providers: [wait-postgres]
+      env:
+        - POSTGRES_DB=sampledb
+        - POSTGRES_USER=sample
+        - POSTGRES_PASSWORD=sample
+        - POSTGRES_HOST=127.0.0.1
+        - POSTGRES_PORT=55432
+
+  # If nothing is listening on the profile's tcp_wait host/port, print the
+  # install command for this OS instead of failing with a connection error.
+  # The tool never runs privileged commands itself. Only "postgres-local"
+  # can trigger it: "postgres-compose" starts its own database, so the
+  # pre-flight leaves it alone.
+  install:
+    enabled: true
+    engine: postgres

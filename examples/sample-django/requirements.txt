@@ -1,0 +1,9 @@
+Django>=5.0,<6.0
+psycopg[binary]>=3.1
+
+# Required by `django.parallel` in runner.yaml -- without it Django silently
+# falls back to serial execution.
+tblib>=3.0
+
+# Required by `coverage.enabled` in runner.yaml.
+coverage>=7.4
