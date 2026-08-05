@@ -6,6 +6,7 @@ A fast, single-binary **terminal UI for running Python tests** — Django and py
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Go 1.23](https://img.shields.io/badge/Go-1.23-00ADD8.svg)](go.mod)
 ![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-blue.svg)
+[![Buy me a coffee](https://img.shields.io/badge/support-buy%20me%20a%20coffee-FF813F.svg)](#support-the-project)
 
 > `manage.py test` prints one dot per test, hides captured output on pass, has no
 > machine-readable discovery, and no re-run-failed. This gives you a real feedback
@@ -258,6 +259,18 @@ go vet ./... && gofmt -l .
 Tests that spawn real subprocesses, Docker, or a database are **`-short`-skippable**
 and gated on the relevant tool being available. Linux runtime behavior is validated
 in CI and can be reproduced locally via WSL.
+
+## Support the project
+
+This tool is free and MIT-licensed, and it always will be. If it saved you an
+afternoon of squinting at dots, you can buy me a coffee — it goes straight to
+keeping the issue tracker moving.
+
+[![Invitame un café en cafecito.app](https://cdn.cafecito.app/imgs/buttons/button_2.svg)](https://cafecito.app/gianluca-v)
+
+Payments go through Cafecito, which accepts Mercado Pago, credit/debit cards,
+and bank transfer. Supporting is entirely optional and gets you no special
+treatment in issues or pull requests — bug reports are worth just as much.
 
 ## Contributing
 
